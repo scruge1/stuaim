@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { createMiningCallObserver } from './mining-call-observer.ts';
 
 const MAX_OUTPUT = 12 * 1024;
 const LOCAL_ACTIONS = new Set(['plan', 'retrieval_plan', 'consensus']);
@@ -61,6 +62,8 @@ function invoke(runtime: ReturnType<typeof binding>, request: object, timeout: n
                 signal?: AbortSignal, internal = false): Promise<any> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(new Error('Research cancelled before execution.')); return; }
+    const input = JSON.stringify(request);
+    if (Buffer.byteLength(input) > 512 * 1024) { reject(new Error('Research request exceeded its byte limit.')); return; }
     const child = spawn(runtime.command[0], runtime.command.slice(1), {
       cwd: runtime.home, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
       env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
@@ -111,7 +114,7 @@ function invoke(runtime: ReturnType<typeof binding>, request: object, timeout: n
         finish(undefined, value);
       } catch (error) { finish(new Error('Research helper failed: ' + String(error).slice(0, 700))); }
     });
-    child.stdin.end(JSON.stringify(request));
+    child.stdin.end(input);
   });
 }
 
@@ -167,49 +170,54 @@ async function mine(runtime: ReturnType<typeof binding>, params: any, ctx: any, 
     current();
     if (!plan.ok) return plan;
     if (plan.cached_result) return plan.cached_result;
-    const responses: object[] = [];
+    const callArtifactIds: string[] = [];
     let unavailable = false;
     for (let source = 0; source < plan.sources.length && !controller.signal.aborted && !unavailable; source++) {
       for (let shard = 0; shard < plan.shards.length && !controller.signal.aborted && !unavailable; shard++) {
         current();
-        let status = 'model_error', text = '';
+        const observer = createMiningCallObserver(source, shard);
+        let outcome: 'returned' | 'model_error' | 'cancelled' | 'deadline' = 'model_error';
+        let result: any = null;
         try {
           // Pi1.4 public facade resolves this provider's request-time auth. No URL,
           // API key, tools or provider override comes from the mining request.
           const stream = ctx.modelRegistry.streamSimple(model, { systemPrompt: plan.system_prompts[shard], messages: [{
             role: 'user', content: plan.sources[source].user_prompt,
             timestamp: Date.now(),
-          }] }, { reasoning: 'off', temperature: 0.1, maxTokens: modelBinding.output_tokens, signal: controller.signal });
-          const result: any = await new Promise((resolve, reject) => {
+          }] }, { reasoning: 'off', temperature: 0.1, maxTokens: modelBinding.output_tokens, signal: controller.signal,
+            ...observer.options });
+          result = await new Promise((resolve, reject) => {
             const stop = () => reject(new Error('Mining request cancelled.'));
             controller.signal.addEventListener('abort', stop, { once: true });
             if (controller.signal.aborted) stop();
             stream.result().then(resolve, reject).finally(() => controller.signal.removeEventListener('abort', stop));
           });
-          current();
-          if (result.provider !== modelBinding.provider || result.model !== modelBinding.id || result.api !== modelBinding.api)
-            status = 'model_changed';
-          else if (result.stopReason === 'length') status = 'length';
-          else if (result.stopReason === 'stop' && Array.isArray(result.content)
-              && result.content.every((part: any) => ['text', 'thinking'].includes(part.type))) {
-            text = result.content.filter((part: any) => part.type === 'text').map((part: any) => part.text).join('');
-            status = Buffer.byteLength(text) <= 32768 ? 'ok' : 'malformed';
-            if (status !== 'ok') text = '';
-          }
+          outcome = 'returned';
         } catch {
-          status = controller.signal.aborted ? timedOut ? 'deadline' : 'cancelled' : 'model_error';
+          outcome = controller.signal.aborted ? timedOut ? 'deadline' : 'cancelled' : 'model_error';
         }
-        responses.push({ source, shard, status, text });
+        const observation = observer.seal(outcome, result);
+        current();
+        // Each call settles separately; a batch carries references, never all
+        // provider outputs. This records evidence without scheduling inference.
+        const observed = await invoke(runtime, { action: 'mine_observe', selection, session_id: session, model_binding: modelBinding,
+          plan_artifact_id: plan.plan_artifact_id, observation }, 30000,
+        controller.signal.aborted ? undefined : controller.signal, true);
+        current();
+        if (!observed.ok || !/^sha256:[a-f0-9]{64}$/.test(observed.artifact_id ?? '')
+            || typeof observed.source_status !== 'string')
+          throw new Error('Mining call observation was not admitted; delivery held; inspect retained bound artifacts.');
+        callArtifactIds.push(observed.artifact_id);
         // First native transport/route failure is model-health evidence, not
         // permission to repeat a dead backend across the remaining corpus.
-        unavailable = status === 'model_error' || status === 'model_changed';
+        unavailable = observed.source_status === 'model_error' || observed.source_status === 'model_changed';
       }
     }
     current();
     // Cancellation can publish a failure ledger only, using a separate bounded
     // settlement call. It cannot schedule inference or mark any source seen.
     const value = await invoke(runtime, { action: 'mine_finish', selection, session_id: session, model_binding: modelBinding,
-      plan_artifact_id: plan.plan_artifact_id, responses, cancelled: signal?.aborted === true,
+      plan_artifact_id: plan.plan_artifact_id, call_artifact_ids: callArtifactIds, cancelled: signal?.aborted === true,
       timed_out: timedOut }, 30000, controller.signal.aborted ? undefined : controller.signal);
     current();
     if (controller.signal.aborted && value.ok)

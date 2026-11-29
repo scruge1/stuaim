@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+import uuid
 from unittest.mock import patch
 
 from harness import research_mining as m
@@ -158,9 +159,34 @@ class MiningRuntimeTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def observation(self, plan, text=None, source=0, shard=0):
+        """Scripted schema fixture only; the native test exercises actual SDK callbacks."""
+        text = text if text is not None else json.dumps({"claims": [{"field": "count", "claim": "Seven trees.", "relevance": 3, "confidence": 0.9, "evidence_span": "seven trees"}]})
+        effective = {"model": self.model["id"], "stream": True, "temperature": 0.1, "max_tokens": self.model["output_tokens"],
+                     "messages": [{"role": "system", "content": plan["system_prompts"][shard]},
+                                  {"role": "user", "content": plan["sources"][source]["user_prompt"]}]}
+        serialized = r.wire(effective).decode()
+        url = self.model["base_url"] + "/chat/completions"
+        return {"schema": "research-mining-call-observation/v1", "scope": "sdk_call_observation", "call_id": str(uuid.uuid4()),
+                "source": source, "shard": shard, "duration_ms": 1, "outcome": "returned", "capture_limited": False,
+                "payloads": [{"sha256": r.digest(serialized.encode()), "payload_json": serialized, "omitted_fields": 0}],
+                "attempts": [{"method": "POST", "url_sha256": r.digest(url.encode()), "route": url, "status": 200,
+                              "content_type": "text/event-stream", "outcome": "response"}],
+                "provider_events": [{"id": "fixture-response", "model": self.model["id"], "choices": [
+                    {"index": 0, "content": text, "finish_reason": None, "tool_calls": False}]},
+                    {"id": "fixture-response", "model": self.model["id"], "choices": [
+                    {"index": 0, "content": None, "finish_reason": "stop", "tool_calls": False}]}],
+                "result": {"provider": self.model["provider"], "model": self.model["id"], "api": self.model["api"],
+                           "responseModel": None, "responseId": "fixture-response", "stopReason": "stop", "content": [{"type": "text", "text": text}]}}
+
+    def observe(self, plan, value=None):
+        return self.runtime.execute({"action": "mine_observe", **self.common, "plan_artifact_id": plan["plan_artifact_id"],
+                                     "observation": value if value is not None else self.observation(plan)})
+
     def finish(self, plan, **values):
-        row = {"source": 0, "shard": 0, "status": "ok", "text": json.dumps({"claims": [{"field": "count", "claim": "Seven trees.", "relevance": 3, "confidence": 0.9, "evidence_span": "seven trees"}]})}
-        return self.runtime.execute({"action": "mine_finish", **self.common, "plan_artifact_id": plan["plan_artifact_id"], "responses": [row], **values})
+        call = self.observe(plan)
+        return self.runtime.execute({"action": "mine_finish", **self.common, "plan_artifact_id": plan["plan_artifact_id"],
+                                     "call_artifact_ids": [call["artifact_id"]], **values})
 
     def test_dispatch_publication_cached_read_and_explicit_successful_resume(self):
         plan = self.runtime.execute(self.request)

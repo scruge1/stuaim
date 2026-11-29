@@ -1,4 +1,30 @@
-# Pi harness parity audit — 8 November 2026
+# Pi harness parity audit — November 2026
+
+## Reconciliation — 29 November 2026
+
+The public branch was checked at
+`c8eb2878f4fbe3daf2c5a3e2addaa98788496fbc` (9 November). The latest
+review covers portable work developed since that release. This update ports
+bounded research-call observations, strict managed-child completion and
+provider-input checks, required acceptance-path coverage, and a narrow
+model-service descriptor-race repair. See
+[the current engineering status](NOV-2026-ENGINEERING-STATUS.md) for exact
+scope and [the upgrade ledger](UPGRADES.md) for source and tests.
+
+The historical source-comparison table below is preserved. Several entries
+were resolved on 8 November itself: structured prompt sections, telemetry,
+answer-first continuation and other changes must not be implemented a second
+time. Read current source and the merge history before acting on an old gap.
+The November runtime ports do not establish complete private/public parity,
+installed-home adoption, live-model quality or unattended project completion.
+
+The repeatable inventory remains `scripts/pi_source_parity.py`. Run it with
+an explicit mapping and retain the source snapshot date beside its report.
+Hash differences require a behavior review; they are not an instruction to
+overwrite either side. Keep private source bodies and original runtime
+evidence outside the public repository.
+
+## Original audit — 8 November 2026
 
 **Baseline:** public main `f0d22fc28d2efb9e9e4ce47239ac946287c239a1`
 (26 October 2026). This document records a **source-level comparison**, not
@@ -38,9 +64,10 @@ owner-scoped execution guard. Complete ChatGPT conversations are still
 separate from Pi session JSONLs; a personal account export is required for
 verbatim recovery and has not been ingested.
 
-Optional hashed context-size diagnostics are being qualified separately in
-[PR #82](https://github.com/scruge1/lowvram-agentic-harness/pull/82);
-a draft PR must not be represented as a released public capability.
+Optional hashed context-size diagnostics were subsequently merged through
+[PR #82](https://github.com/scruge1/stuaim/pull/82). The original audit's
+pending status is superseded by that merge; installed-home adoption still
+needs its own evidence.
 See [the current upgrade ledger](UPGRADES.md) and [issue #79](https://github.com/scruge1/lowvram-agentic-harness/issues/79)
 for remaining negative-control gates.
 
@@ -88,7 +115,7 @@ Run the focused check with
 Node 22.13+ is required for the TypeScript integration control; environments
 without Node skip that particular check rather than claiming it ran.
 
-## Priorities for the next source ports
+## Priorities recorded by the original audit (historical)
 
 1. **Real large-session compaction:** compare exact source pins and output
    survival through an actual Pi 1.4 compact/reopen cycle, across project

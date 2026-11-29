@@ -468,6 +468,18 @@ def _recover(home, state):
     return matches[0] if matches else None
 
 
+def _retains_lease(pid, lock):
+    for fd in (Path("/proc") / str(pid) / "fd").iterdir():
+        try:
+            target = os.readlink(fd)
+        except FileNotFoundError:
+            # An unrelated descriptor can close after procfs enumerates it.
+            continue
+        if target == str(lock):
+            return True
+    return False
+
+
 def _listener(pid, port):
     sockets = set()
     for fd in (Path("/proc") / str(pid) / "fd").iterdir():
@@ -662,7 +674,7 @@ def start(home, *, allow_gpu=False, port=0, startup_timeout=120):
                     ready = False
                 if ready:
                     lock = root / "service.lock"
-                    require(any(os.readlink(fd) == str(lock) for fd in (Path("/proc") / str(process.pid) / "fd").iterdir()),
+                    require(_retains_lease(process.pid, lock),
                             "Native server did not retain its inherited lifetime lease")
                     state["phase"] = "running"
                     bootstrap.publish_json(root / "service.json", state)

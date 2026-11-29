@@ -87,7 +87,9 @@ class ModelServiceTests(unittest.TestCase):
             item.size = 4
             stream.addfile(item, io.BytesIO(b"MIT\n"))
         self.spec = service.specification(model="qwen3vl-8b-instruct-q4-k-m", context=4096, max_output=32,
-                                          threads=2, batch_threads=2, ram_required_bytes=12 * 1024 ** 3)
+                                          threads=2, batch_threads=2, ram_required_bytes=64 * 1024 ** 2)
+        # This fixture runs a small Python HTTP server, not the pinned model.
+        # Keep real resource admission without requiring model-sized free RAM.
         self.spec["model"].update(name=self.model.name, sha256=digest(self.model), bytes=self.model.stat().st_size)
         self.spec["runtime"]["archives"] = [{"name": self.archive.name, "sha256": digest(self.archive),
                                             "bytes": self.archive.stat().st_size, "unpacked_max_bytes": 1024 ** 2,
@@ -196,6 +198,16 @@ class ModelServiceTests(unittest.TestCase):
         with self.assertRaisesRegex(service.ModelServiceError, "atomic resource-owner"):
             service._resources(spec, allow_gpu=True)
 
+    def test_declared_free_ram_refuses_unknown_and_insufficient_capacity(self):
+        required_gb = self.spec["resources"]["ram_required_bytes"] / 1e9
+        for available in (None, 0, required_gb / 2):
+            with self.subTest(available_gb=available), mock.patch.object(
+                service.hardware_probe, "ram_info", return_value={"available_gb": available}
+            ), self.assertRaisesRegex(service.ModelServiceError, "free system RAM"):
+                service._resources(self.spec, allow_gpu=False)
+        with mock.patch.object(service.hardware_probe, "ram_info", return_value={"available_gb": required_gb}):
+            service._resources(self.spec, allow_gpu=False)
+
     def test_pidfd_helper_drift_refuses_before_launch(self):
         self.provision()
         with mock.patch.object(service, "PIDFD_SHA256", "0" * 64), self.assertRaisesRegex(service.ModelServiceError, "helper byte drift"):
@@ -214,6 +226,67 @@ class ModelServiceTests(unittest.TestCase):
             self.assertEqual(service.stop(self.home)["status"], "stopped")
             self.assertIsNone(service._process(started["pid"]))
             self.assertEqual(service.stop(self.home)["status"], "stopped")
+
+    def test_closed_unrelated_descriptor_does_not_refuse_owned_start(self):
+        self.provision()
+        original_iterdir = Path.iterdir
+        enumerated = []
+        def with_closed_descriptor(directory):
+            entries = original_iterdir(directory)
+            if directory.name == "fd" and directory.parent.parent == Path("/proc"):
+                enumerated.append(str(directory))
+                return iter([directory / "closed-before-readlink", *entries])
+            return entries
+        with self.lifecycle(), mock.patch.object(Path, "iterdir", with_closed_descriptor):
+            started = service.start(self.home, startup_timeout=5)
+            self.assertEqual(started["status"], "running")
+            self.assertIn(f"/proc/{started['pid']}/fd", enumerated)
+            self.assertIsNotNone(service._process(started["pid"]))
+            self.assertEqual(service.stop(self.home)["status"], "stopped")
+            self.assertIsNone(service._process(started["pid"]))
+            self.assertNotIn(started["pid"], service._CHILDREN)
+
+    def test_missing_inherited_lease_refuses_and_settles_owned_child(self):
+        self.provision()
+        original_readlink = os.readlink
+        lock = self.root / "state/model-service/service.lock"
+        vanished = []
+        def without_lease(path, *args, **kwargs):
+            target = original_readlink(path, *args, **kwargs)
+            if target == str(lock):
+                vanished.append(str(path))
+                raise FileNotFoundError("inherited lease descriptor disappeared")
+            return target
+        with self.lifecycle():
+            with mock.patch.object(service.os, "readlink", side_effect=without_lease):
+                with self.assertRaisesRegex(service.ModelServiceError, "did not retain its inherited lifetime lease"):
+                    service.start(self.home, startup_timeout=5)
+            self.assertTrue(vanished)
+            state = service._read(self.root / "state/model-service/service.json")
+            self.assertEqual(state["phase"], "stopped")
+            self.assertIn("ModelServiceError: Native server did not retain", state["last_start_failure"])
+            self.assertIsNone(service._process(state["pid"]))
+            self.assertNotIn(state["pid"], service._CHILDREN)
+
+    def test_procfs_inspection_errors_refuse_and_settle_owned_child(self):
+        self.provision()
+        original_probe = service._retains_lease
+        for operation, error_type in (("readlink", PermissionError), ("readlink", ProcessLookupError),
+                                      ("iterdir", PermissionError), ("iterdir", FileNotFoundError)):
+            with self.subTest(operation=operation, error=error_type.__name__):
+                def unavailable(pid, lock):
+                    owner = service.os if operation == "readlink" else Path
+                    with mock.patch.object(owner, operation, side_effect=error_type("procfs inspection unavailable")):
+                        return original_probe(pid, lock)
+                with self.lifecycle():
+                    with mock.patch.object(service, "_retains_lease", side_effect=unavailable):
+                        with self.assertRaises(error_type):
+                            service.start(self.home, startup_timeout=5)
+                    state = service._read(self.root / "state/model-service/service.json")
+                    self.assertEqual(state["phase"], "stopped")
+                    self.assertTrue(state["last_start_failure"].startswith(error_type.__name__ + ":"))
+                    self.assertIsNone(service._process(state["pid"]))
+                    self.assertNotIn(state["pid"], service._CHILDREN)
 
     def test_initial_empty_exec_argv_waits_without_weakening_nonempty_identity(self):
         self.provision()

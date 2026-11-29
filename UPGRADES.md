@@ -5,6 +5,107 @@ and remaining adoption limits. Extend this file with later accepted changes.
 Keep private transcripts, machine locators, credentials, and generated run state
 out of the public repository. Git records the resulting commit after publication.
 
+## Reconstruct observed research calls — 2026-11-29
+
+Parent: `c8eb2878f4fbe3daf2c5a3e2addaa98788496fbc`.
+
+Port the bounded SDK-call observation repair from the reviewed November
+candidate. The existing selected-model call now retains effective payload,
+transport attempts, provider termination and returned text in immutable
+per-call records. Final mining and consensus inputs are reconstructed from
+those records and a separately bound settlement. Removing provenance cannot
+downgrade a new observed plan to the historical validator. Historical records
+remain readable as unobserved; an unchanged successful observed result can be
+resumed only after revalidation.
+
+The observer preserves the SDK's request, Response object, cancellation and
+stream consumption. Captures have explicit byte limits. Cached reads expose
+metadata, not captured callback bodies. Home preflight requires the new files;
+the backend requires the call owner, observer and validator in its checked
+source manifest. No new model router or inference service is installed.
+
+Validation: focused research mining, observation, consensus, planning, runtime
+and home tests; `tests/test_pi_research_mining_native.mjs` against Pi 1.4 and
+synthetic provider responses. Controls cover omitted/changed source pins,
+payload and output drift, truncation, missing termination, duplicate calls,
+session/plan mismatch, cancellation and metadata-only readback. This establishes
+SDK-call observations, not physical model identity, factual truth, independent
+model families or protection from another process acting as the same user.
+
+## Require completed and correctly scoped managed-child delivery — 2026-11-29
+
+Parent: `c8eb2878f4fbe3daf2c5a3e2addaa98788496fbc`.
+
+Update the existing managed child so only a normal `stop` with well-typed,
+nonempty text can return successfully. Length termination, unfinished tool
+use, unknown termination and malformed content remain failures. At the native
+provider payload hook, validate the effective model, exact system and delegated
+prompt, and admitted tool scope before sending the request. Preserve a prior
+payload hook's receiver and replacement semantics; retain payload/prompt hashes
+and bounded metadata without raw provider-payload copies.
+
+The existing grant checks, single-child limit, source revalidation, parent
+cancellation, journal and cleanup remain in force. Private role plumbing and
+machine-specific runtime bindings are not copied. Tests in
+`tests/test_pi_managed_child.py` and `tests/test_pi_managed_child_native.mjs`
+cover completion, effective payload changes, current grants and cancellation.
+Controlled native responses do not establish real-model task quality or
+installed-home adoption.
+
+## Bind required acceptance paths to independent results — 2026-11-29
+
+Parent: `c8eb2878f4fbe3daf2c5a3e2addaa98788496fbc`.
+
+Extend the existing SSOT stage with an optional `path_coverage` contract.
+The independent verifier must report every declared path's passing test
+identity for the current run, manifest and profile. A zero process exit does
+not excuse missing, skipped, failed, duplicate or ambiguous required evidence.
+The host captures a fresh regular report, retains its hash and invalidates
+acceptance if that report changes. Negative controls cannot seed the positive
+report destination. Existing stages without the contract retain their behavior.
+
+`ssot.unittest_paths` uses the existing unittest loader and outcomes, including
+subtests, to emit the host-bound report. `scripts/project_matrix_paths.py`
+projects a selected profile from an existing Markdown inventory; unresolved
+bindings remain gaps. Neither helper invents requirements or establishes that
+the reviewed inventory covers the entire product. See
+[Required acceptance paths](ACCEPTANCE-PATHS.md).
+
+Validation: `test_path_coverage.py`, `test_ssot_control.py`,
+`test_unittest_paths.py` and `test_project_matrix_paths.py`, including replay,
+report replacement, malformed XML, missing/failed/skipped checks and producer
+claims that disagree with the independent verifier. Target project acceptance
+remains separate from this package qualification.
+
+## Tolerate an unrelated descriptor closing during model startup — 2026-11-29
+
+Parent: `c8eb2878f4fbe3daf2c5a3e2addaa98788496fbc`.
+
+The model-service lease check now ignores `FileNotFoundError` for an individual
+descriptor that disappears between procfs enumeration and `readlink`.
+It still requires the exact inherited lifetime lease. Process/directory loss,
+permission errors and a missing lease retain refusal and owned-child cleanup.
+
+Validation: `tests/test_model_service.py`, including actual synthetic
+process/socket/lease behavior and unknown or insufficient RAM refusal. The tiny
+test server declares a 64 MiB requirement rather than borrowing a real model's
+12 GiB requirement; production admission still uses actual available memory.
+This is a Linux procfs recovery fix, not a GPU allocation or preemption feature.
+
+### Integration checks for the November source ports
+
+The download/retry fixture now spells its 200 ms curl timeout as `0.2` instead
+of `.2`, which curl 8.14.1 rejects before attempting a connection. All nine
+local-TLS/download tests pass with the actual curl executable; production
+timeouts, retry policy and certificate/hash checks are unchanged.
+
+The actual source-backed workflow capture was rerun after the controller
+change. Its generated receipt pins the updated controller and the Linux
+result bytes; all ten media tests pass. The historical visual assets and their
+manifest remain unchanged because neither changed hash affects rendered
+content. See [the dated candidate results](NOV-2026-ENGINEERING-STATUS.md#29-november-candidate-results)
+for native qualification and the remaining failed release checks.
+
 ## Provenance-preserving MemPalace → Dream evidence conversion — 2026-11-08
 
 Parent: `e549d81456970446924478e4d77428c396f604d8`.

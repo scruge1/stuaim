@@ -12,7 +12,7 @@
     "accepted": true,
     "authority_cap": "tested",
     "complete": true,
-    "result_sha256": "be0d4d14883f99617f58ad227bbfe062ddd918854d1904df2b351a8b7d6dd500",
+    "result_sha256": "b6fa00d36edf3fa279a67617440967b60a5be35cc2d394837fa336643e739c34",
     "result_text": "accepted: admitted research and corrective retry were used",
     "stage_state": "verified"
   },
@@ -22,7 +22,7 @@
     "examples/enforced-task/task.json": "3b4661df28fbb6de0f46c5c279c7eb2f8bed3917ec4573f94d40df91ac130a1f",
     "examples/enforced-task/verify_result.py": "4d754ef9aff73cf279fcf78a063358cf4a9e097da4602a4a2e255031c32e6b5b",
     "examples/enforced-task/worker.py": "5bede1e2707e535f9776ba7e4c85ca26cf99c40ba80008e0f1b3f4f6828377b1",
-    "ssot/control.py": "8f09d2a7bbe06a747dd01e5c1b0a3f1cb87a9ba3eb463a1e10f4f7d2a64443d1"
+    "ssot/control.py": "8f23c1b5b5148a79332ad32c094d434786a71cfcc9916a16d7f6ef6154f70d2e"
   },
   "source_hash_mode": "canonical_lf_text_sha256",
   "task": "offline-enforced-example",

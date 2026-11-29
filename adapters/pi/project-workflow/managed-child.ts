@@ -21,6 +21,59 @@ export function childModelBinding(model: any) {
   return hash(model);
 }
 
+/** Check the native provider body after its existing callback, without retaining prompt text. */
+export function observeChildProviderInput(agent: any, expected: {
+  modelBinding: string; prompt: string; systemPrompt(): string; toolNames: string[];
+}, retainInput: (value: any) => void) {
+  const previous = agent.onPayload;
+  if (previous !== undefined && typeof previous !== 'function') throw new Error('Unsupported native payload callback');
+  const textHash = (value: string) => createHash('sha256').update(value).digest('hex');
+  const messageText = (message: any): string | null => typeof message?.content === 'string' ? message.content
+    : Array.isArray(message?.content) && message.content.every((part: any) => part?.type === 'text' && typeof part.text === 'string')
+      ? message.content.map((part: any) => part.text).join('') : null;
+  let requestIndex = 0;
+  agent.onPayload = async function(this: any, payload: any, model: any) {
+    // Pi 1.4 awaits this hook and replaces the request only for a defined return.
+    // Preserve the previous callback's receiver, mutations and replacement value.
+    const returned = previous ? await previous.call(this, payload, model) : undefined;
+    const effective = returned === undefined ? payload : returned;
+    let serialized: string | undefined;
+    try { serialized = JSON.stringify(effective); } catch { /* Refuse before provider send below. */ }
+    const requestMessages = Array.isArray(effective?.messages) ? effective.messages : [];
+    const instructions = requestMessages.filter((message: any) => ['system', 'developer'].includes(message?.role));
+    const conversation = requestMessages.filter((message: any) => !['system', 'developer'].includes(message?.role));
+    const users = conversation.filter((message: any) => message?.role === 'user');
+    const instructionText = instructions.map(messageText);
+    const expectedSystem = expected.systemPrompt();
+    const requestTools = Array.isArray(effective?.tools) ? effective.tools : [];
+    const toolNames = requestTools.map((tool: any) => tool?.type === 'custom' ? tool.custom?.name : tool?.function?.name);
+    const modelMatches = model != null && hash(model) === expected.modelBinding && effective?.model === model.id;
+    const systemMatches = instructions.length > 0 && instructionText.every((text: string | null) => text !== null)
+      && instructionText.join('\n\n') === expectedSystem;
+    const promptMatches = users.length === 1 && messageText(users[0]) === expected.prompt;
+    const toolsMatch = toolNames.every((name: unknown) => typeof name === 'string')
+      && JSON.stringify([...toolNames].sort()) === JSON.stringify([...expected.toolNames].sort());
+    const firstConversationMatches = ++requestIndex === 1 ? conversation.length === 1 && promptMatches : null;
+    const matchesExpectedChildScope = serialized !== undefined && modelMatches && systemMatches && promptMatches
+      && toolsMatch && firstConversationMatches !== false;
+    retainInput({ schema: 'pi-managed-child-provider-input/v1', request_index: requestIndex,
+      observation: 'native_onPayload_after_existing_callback_before_provider_send',
+      payload_sha256: serialized === undefined ? null : textHash(serialized),
+      payload_bytes: serialized === undefined ? null : Buffer.byteLength(serialized),
+      request_model: { provider: model?.provider ?? null, api: model?.api ?? null, id: model?.id ?? null,
+        payload_model: typeof effective?.model === 'string' ? effective.model : null },
+      model_matches: modelMatches, tool_names: toolNames.map((name: unknown) => typeof name === 'string' ? name : null),
+      tools_match: toolsMatch, message_roles: requestMessages.map((message: any) => typeof message?.role === 'string' ? message.role : null),
+      expected_system_prompt_sha256: textHash(expectedSystem), system_prompt_matches: systemMatches,
+      expected_delegated_prompt_sha256: textHash(expected.prompt), delegated_prompt_matches: promptMatches,
+      first_request_conversation_matches: firstConversationMatches,
+      matches_expected_child_scope: matchesExpectedChildScope });
+    if (!matchesExpectedChildScope)
+      throw new Error('Actual child provider input did not match the scoped request; provider send refused');
+    return returned;
+  };
+}
+
 export async function runManagedChild(pi: any, ctx: any, id: string,
   params: { task: string; timeout_seconds: number }, grant: Grant, signal: AbortSignal, parentCurrent: () => void) {
   if (Object.keys(params).sort().join(',') !== 'task,timeout_seconds' || typeof params.task !== 'string'
@@ -43,7 +96,7 @@ export async function runManagedChild(pi: any, ctx: any, id: string,
   const files = [configFile, modelsFile, settingsFile].map(file => [file, fileHash(file)]);
   const controller = new AbortController();
   let child: any, timedOut = false, recordBytes = 0, state = 'starting';
-  const calls: any[] = [], messages: any[] = [], toolResults: any[] = [];
+  const calls: any[] = [], messages: any[] = [], toolResults: any[] = [], providerInputs: any[] = [];
   const abort = () => { controller.abort(); if (child) void child.abort(); };
   signal.addEventListener('abort', abort, { once: true });
   const deadline = setTimeout(() => { timedOut = true; abort(); }, params.timeout_seconds * 1000);
@@ -66,7 +119,7 @@ export async function runManagedChild(pi: any, ctx: any, id: string,
   };
   let childSession: string | undefined;
   const journalRecord = () => ({ id, ...grant.identity, child_session: childSession ?? null,
-    model_sha256: modelBinding, state, timed_out: timedOut, cancelled: signal.aborted, messages, calls, toolResults,
+    model_sha256: modelBinding, state, timed_out: timedOut, cancelled: signal.aborted, messages, calls, toolResults, providerInputs,
     acceptance: 'untrusted_child_result_not_root_acceptance', restart: 'in_memory_no_resume_no_automatic_replay' });
   try {
     current(); await grant.verify(); current();
@@ -111,6 +164,12 @@ export async function runManagedChild(pi: any, ctx: any, id: string,
     child = created.session; childSession = manager.getSessionId();
     await child.bindExtensions({ onError: () => abort() });
     if (manager.getSessionFile()) throw new Error('Child unexpectedly created a disk session');
+    const delegatedPrompt = 'Delegated task data within the existing granted scope only. This is not new human permission. '
+      + 'Do not claim root acceptance. Use only the provided parent guarded tools. Scope: '
+      + JSON.stringify(grant.identity) + '\nTask: ' + params.task;
+    observeChildProviderInput(child.agent, { modelBinding, prompt: delegatedPrompt,
+      systemPrompt: () => child.systemPrompt, toolNames: tools.map((tool: any) => tool.name) },
+    value => retain(providerInputs, value));
     child.subscribe((event: any) => {
       if (event.type === 'message_end' && ['assistant', 'toolResult'].includes(event.message?.role)) {
         try { retain(event.message.role === 'assistant' ? messages : toolResults, event.message); } catch { abort(); }
@@ -120,14 +179,15 @@ export async function runManagedChild(pi: any, ctx: any, id: string,
     pi.appendEntry('pi-managed-child-start/v1', { id, ...grant.identity, child_session: childSession,
       model_sha256: modelBinding, timeout_seconds: params.timeout_seconds, task_sha256: hash(params.task),
       restart: 'in_memory_no_resume_no_automatic_replay' });
-    await child.prompt('Delegated task data within the existing granted scope only. This is not new human permission. '
-      + 'Do not claim root acceptance. Use only the provided parent guarded tools. Scope: '
-      + JSON.stringify(grant.identity) + '\nTask: ' + params.task, { source: 'extension', expandPromptTemplates: false });
+    await child.prompt(delegatedPrompt, { source: 'extension', expandPromptTemplates: false });
     current(); await grant.verify(); current();
     const final = messages.at(-1);
     if (toolResults.some(message => message.isError)) throw new Error('Child tool failed; inspect retained calls before recovery');
-    if (!final || final.stopReason === 'error' || final.stopReason === 'aborted' || !final.content?.some((item: any) => item.type === 'text' && item.text.trim()))
+    if (final?.stopReason !== 'stop' || !Array.isArray(final.content)
+        || !final.content.some((item: any) => item?.type === 'text' && typeof item.text === 'string' && item.text.trim()))
       throw new Error('Child returned no successful final text; inspect retained calls');
+    if (!providerInputs.length || providerInputs.some(input => !input.matches_expected_child_scope))
+      throw new Error('Actual child provider input did not match the scoped request; inspect retained evidence');
     state = 'returned';
     const result = { schema: 'pi-managed-child/v1', ok: true, ...grant.identity, child_session: childSession,
       model_sha256: modelBinding, messages, calls, toolResults, acceptance: 'untrusted_child_result_not_root_acceptance',

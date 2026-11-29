@@ -1,164 +1,134 @@
-# November 2026 engineering status and public upstream plan
+# November 2026 engineering status
 
-**Recorded:** 2026-11-08
-**Public baseline:** main at f0d22fc28d2efb9e9e4ce47239ac946287c239a1 (2026-10-26)
-**Scope:** sanitized synthesis of current development direction, not a code
-transfer or an acceptance certificate for the private system.
+**Reviewed:** 29 November 2026
+**Public source baseline:** `c8eb2878f4fbe3daf2c5a3e2addaa98788496fbc`
+(9 November 2026).
+**Scope:** reconcile portable source with work since the previous public
+update. A source port, a package test and adoption by an installed home are
+different milestones.
 
-This document distinguishes the **public implementation**, **privately tested
-candidates**, and **proposals**. Nothing described as a candidate is silently
-installed by the public bootstrap. There is no claim that all private
-experiments, their test suites, or their performance transfer to another host.
+## Changes in this update
 
-## Public source adoption postscript — later on 8 November 2026
+The source review found four bounded changes that can be reproduced without
+the original machine, its services or private project data. They extend the
+existing research, managed-child, SSOT and model-service components.
 
-This was initially a **26 October baseline** summary and proposal; the
-following changes have now been committed, independently reviewed against
-source and merged after full Linux/Windows offline CI:
+| Component | Previous failure | Updated behavior |
+| --- | --- | --- |
+| Research mining | A returned mining result did not retain enough evidence to reconstruct the effective SDK call and its termination. | Bounded per-call observations record the effective request, transport outcome, provider terminal event and SDK response. Final results and consensus inputs are rebuilt from immutable call and settlement records. Missing or altered evidence cannot gain complete observed coverage. |
+| Managed child | Text from a length-limited or otherwise unfinished child could be reported as a successful return. The provider request was not checked at the final payload hook. | A return requires a normal `stop` and nonempty, well-typed final text. The effective provider payload must match the admitted model, system instructions, delegated prompt and tool scope before it is sent. |
+| Required acceptance paths | A verifier's zero exit status could leave a declared behavior untested. | An optional required-path contract binds passing JUnit cases to the current run, manifest and profile. Missing, skipped, failed, duplicated, stale or changed evidence refuses acceptance. The matrix adapter projects the contract; the unittest adapter emits its bound JUnit evidence. |
+| Model-service lease inspection | A descriptor disappearing while `/proc/<pid>/fd` was being inspected could abort otherwise valid startup. | Ignore only that individual vanished descriptor. The exact inherited lease is still required; process loss, permission failures and directory failures retain the existing refusal and owned-child cleanup. |
 
-- Cross-assistant handoff guide/JSON packet: PR #77, `2ecf689`.
-- Source-pinned, bounded Pi system-tool projection: PR #78, `75c4e6d`.
-- Native Pi 1.4 stable prompt sections and append-only synthetic large
-  compaction lifecycle: PR #80, `237cc68`.
-- Opt-in bounded GGUF and physical multi-GPU discovery: PR #81, `f891157`.
+The research and managed-child changes preserve the selected model,
+existing provider transport, project identity and parent ownership. They do
+not introduce another model router, task database, verification authority or
+background service. Required-path coverage is opt-in; existing manifests
+without that contract retain their existing behavior.
 
-These are **public source releases**, not a claim of parity with the
-installed private Pi harness or a new release of the desktop Agent Home.
-Actual independent model-generated long-compaction quality, host-scoped
-unattended task acceptance, dynamic GPU lease-safe loads and complete
-cross-provider chat archives remain unqualified. The initial historical
-table below is preserved as evidence of the gaps identified before these
-merges. The latest source-level parity is in
-[PI-HARNESS-PARITY-2026-11.md](PI-HARNESS-PARITY-2026-11.md).
+The runtime files, focused tests and exact starting revision are listed in
+[UPGRADES.md](UPGRADES.md). The existing
+[release workflow](.github/workflows/offline-release.yml) checks the package
+on Linux and Windows. Native Pi fixtures use the pinned SDK and controlled
+responses; they do not measure the quality of a real model.
 
-## Primary objective
+## What was already public
 
-Deliver a small-footprint, **model-independent agentic workflow** capable of
-long project continuity, reproducible work, explicit tool execution,
-provenance-aware retrieval, failure recovery and independent verification.
-Model choice is subordinate to correct work and actual hardware fit.
+The 8 November work had already added source-pinned bounded tool replies,
+stable Pi prompt sections, context redelivery, answer-first task
+continuation, a read-only session catalogue, optional context telemetry,
+read-only multi-GPU/GGUF discovery, and reviewed memory/Dream evidence
+conversion. These should be extended in place.
 
-The portable control plane, model serving backend, agent harness, user-facing
-desktop control plane and project history **must remain separable**. A local
-worker may eventually assume more orchestration when it independently passes
-the relevant acceptance gates; model availability alone does not grant that
-authority.
+The source comparison tool remains
+[`scripts/pi_source_parity.py`](scripts/pi_source_parity.py). It takes an
+explicit component mapping and reports hashes, sizes and differences without
+copying source. Different bytes require semantic review: the public version
+can contain stronger controls or deliberately different runtime bindings.
 
-## Public and private status
+## Local work that still needs a portable integration
 
-| Workstream | Currently public | Recent development / evidence | Upstream status |
-| --- | --- | --- | --- |
-| Project continuity | Git-backed projects, Pi workflow, reviewed SSOT with independent tests | Cross-assistant recovery, session export and canonical handoff procedure prepared | Documentation and candidate template in this branch; no auto-import |
-| Pi context lifecycle | Native session continuation, model/tool controls, diagnostic guidance | Investigation found repeated unchanged context/tool retrieval and compaction overhead; a structured-prompt hook candidate passed syntax, a two-turn local-model case and six focused context-lifecycle checks | Candidate **not installed or qualified for unattended rollout** |
-| Task results and Kanban | Existing bounded project-board tools and retained evidence | Output duplication/overly verbose board replies reviewed and selective reductions tested | Port only exact validated adapter changes with regression controls |
-| Inference configuration | Hardware probing, model catalog and explicit CPU/MoE offload autotuning | Workload-aware consideration of one/multiple GPUs, context and KV-cache budgets, loaded-model state, concurrent subagents and backend alternatives | Read-only planning candidate outside this repo; no automatic GPU allocation |
-| Long-context work | Explicit selected-model context, independent execution checks | High-context local agent workflows under test; compaction/retrieval accuracy is more important than advertised maximum context | Needs target-specific long-session replay and quality tests |
-| Desktop product | Command-line Pi home is current entry point | User-facing app direction: chat first, history, project boards, settings, plugins, file explorer and readable model controls | Separate product in development, **not** claimed as shipped here |
-| Streaming/always-on services | Existing process/latency diagnostics and lifecycle guards | Investigating RAM, persistent service footprint, idle/wakeable inference rigs and possible implementation alternatives | Measure first. No Rust rewrite or performance improvement claimed |
-| Local orchestration | Portable SSOT reaches local tested under independent acceptance | Long-term objective is dynamic loading of larger open-weight models for strategic oversight and then releasing GPUs to workers | No autonomous local leadership released; external supervision remains where required |
+The following work exists at different stages in the original development
+environment. It is not installed by this public update.
 
-Private qualification results must be re-run with **exact source pins,
-configuration, model identity and negative controls** before they become public
-implementation claims. A proposed architecture or exploratory benchmark is
-not runtime acceptance. Existing draft pull requests also need their own
-merge and adoption reviews.
+| Workstream | Evidence and useful behavior to retain | Remaining public integration |
+| --- | --- | --- |
+| Task lifecycle and definition of done | Selected-profile repairs bind effects and finish calls to the original task, current criteria, owner, session and actual process. | Adapt to the portable workflow and run a complete ordinary task through start, effects, finish and independent review. Preserve uncertain claims without replaying an effect. |
+| Continuous native work | Recent local dispatch and budget-yield work preserves an existing task across clean process exits and resumes with its next action. | The newer native runtime and its board are separate dependencies. Reproduce cancellation, owner pause, crash, no-progress and same-task continuation before adding an adapter. A running dispatcher does not establish completed useful work. |
+| Research freshness | Local intake work preserves original observation dates, recovers indexing and acknowledgement failures, and avoids duplicate research jobs. | Adapt the existing public research request/outcome path and test stale evidence, delayed indexing and recovery without a second generation or rewritten receipt. |
+| Model and GPU planning | Model-specific KV accounting, context slots, model settings and GPU/RAM offload have been investigated and exercised locally. | Publish reproducible capability and measurement contracts. Reservation, drain, swap and resume must use the selected owner's resource manager. Loaded weights alone do not establish an active request; low sampled utilization alone does not grant permission to evict a model. |
+| Research synthesis and lessons | The observed-call repair makes execution reconstructable. | Candidate comparison, critique, assessment, synthesis and lesson applicability at the point of use remain separate integration work. Observations do not establish factual truth or independent model families. |
+| Long-session and memory continuity | Context, source-bound capture and reviewed memory components already exist. | Qualify real model-generated compaction and later task recovery. Historical conversation summaries must not become new task authority or stand in for complete source archives. |
+| Optional preview host | An isolated versioned preview-lifecycle proof exists. | Keep it separate until the public host integration, installation and user-facing workflow are accepted. It is not part of the default home. |
 
-## 1. Context and Pi session efficiency
+Model-specific throughput, private hardware placement and active service state
+are not portable package guarantees. Private sessions, customer documents,
+credentials, machine paths, model files and runtime receipts remain outside
+this repository.
 
-The target is not simply 'more tokens'. Context sent to the model should be
-relevant, attributable and stable across compaction.
+## Validation and adoption
 
-- Retrieve unchanged material once, retain source identity, and avoid reprinting
-  the same large instruction/board/catalog chunks on every tool call.
-- Treat saved session data as **historical evidence**. Distill reviewed project
-  decisions into project-owned files; do not let a transcript summary redefine
-  architecture, task authority or acceptance.
-- Record pre-/post-compaction recovery quality, instruction survival,
-  tool-call correctness, elapsed time, input/output token usage and loss of
-  important constraints.
-- Test actual multi-turn project work with real harness hooks and native tool
-  results, not just isolated prompt formatting or synthetic model replies.
-- Reject stale context or missing source pins when those could invalidate an
-  action. Avoid arbitrary short session durations that interrupt useful work.
+Run the existing package checks from a clean checkout:
 
-**Gate to upstream:** pinned adapter source; documented hook lifecycle and
-reload path; unchanged-data deduplication controls; compaction reconstruction;
-conflict tests; rollback; live task evidence with stable outputs. Candidate
-tests alone cannot bypass this gate.
+```bash
+python -m pip install ruff==0.16.10
+python -m ruff check .
+python scripts/verify_ssot_release.py
+```
 
-## 2. Inference, VRAM and model selection
+Use the focused tests documented with each component. Native fixtures need
+their exact runtime packages; a skipped native fixture is not a pass. The
+research observation fixture uses controlled provider responses, and the
+managed-child fixture tests delivery and cleanup without a real model.
 
-A model's nominal parameter count or configured context window is not enough
-to choose a deployment. Evaluate model weights (including quantization),
-available GPU and system memory, KV cache at the **actual** context, compute
-and PCIe costs, active requests, subagent concurrency and backend behaviour.
+### 29 November candidate results
 
-- Preserve a **backend-agnostic** capability description. Distinguish serving
-  API compatibility from model quality and tool-calling reliability.
-- Compare one GPU, multiple GPUs and CPU/MoE offload through *measured*
-  throughput, latency, memory use, stability and real task success.
-- Reserve memory for the system, framework, KV cache, tools and concurrent
-  agents. The largest model that loads is often not the best workflow.
-- Let a resource planner be **read-only** until the active owner can acquire
-  and release hardware safely and demonstrate rollback without interrupting
-  other workers.
-- Do not hardcode a single model, quantization or 64K/128K/256K claim as
-  universally suitable. Publish task profiles and concrete model revisions
-  only after reproducible measurement.
+The local source candidate passed Ruff 0.16.10 and the focused Python suites:
+78 research tests, 16 home tests, 5 managed-child tests, 60 required-path and
+controller tests, 23 model-service tests, 9 download/retry tests and 10 workflow
+media tests. The actual Pi 1.4 research fixture passed 37 controls; the actual
+Pi 1.4/Hermes managed-child delivery fixture passed 23. Both native fixtures
+used synthetic responses with no network requests or model inference. The
+delivery-only run did not repeat the parent-loss process-kill qualification.
 
-**Gate to upstream:** reproducible hardware/model manifest, pinned backend
-build, memory traces, exact context usage, tool-calling tests and verified
-tasks/hour on the target profile. No claim that an experimental private GPU
-planner is available in the public installer.
+The complete release command ran 1,110 Python tests, with 46 skips, and all
+seven offline self-tests. It returned **failed**, with eight failing/erroring
+tests in its two unit-test groups. One was the published demo's controller
+source pin: the real capture workflow regenerated its evidence against the
+changed controller, and the subsequent 10-test media suite passed. Existing
+visual assets remain pinned to their original capture; their rendered fields
+were unchanged.
 
-## 3. Long-running processes and local-first control
+The other seven failures have these recorded causes:
 
-The aim is economical, recoverable, long-duration task execution—not an
-unbounded process detached from oversight.
+| Affected checks | Finding | Release implication |
+| --- | --- | --- |
+| Four process-guard cleanup tests | This host exposes pidfds and process status but omits `/proc/<pid>/task/<tid>/children`. The existing descendant-discovery probe does not detect that restriction. A representative owned-descendant failure reproduces on both the unchanged public baseline and this candidate; the relevant source and tests are byte-identical. | Qualify on a host with the required interface, and separately repair the incomplete capability probe. Do not count this host as proof of process-tree cleanup. |
+| Two native session-owner tests | This Node 24.22.3 binary reports its process name as `MainThread`, while the existing owner recogniser requires a small set of Node/Pi names. Both tests fail identically on the unchanged baseline. | Owner recognition needs a separate compatibility repair and qualification. Other identity fields matching does not make the current recogniser pass. |
+| One local-CPU bootstrap test | The selected volume's total capacity is below the bootstrap's required 20 GiB free space. | Repeat on a sufficiently provisioned volume. The resource admission check remains enforced. |
 
-- Keep lightweight, persistent control services separate from optional
-  heavyweight inference GPU reservations.
-- Before rewriting a streaming service in Rust or another language, measure
-  its real steady-state RSS, allocator behaviour, event-loop/CPU load,
-  reconnects, transport buffering and end-to-end latency.
-- Model cold starts, sleeping rigs and degraded resources explicitly; failure
-  to wake a device must not silently bypass an agent's acceptance contract.
-- Maintain independent completion authority: logs, model confidence, board
-  state and cached answers are not success receipts.
+The complete release gate has not passed. The baseline comparisons identify
+pre-existing failures; they do not waive those checks. No installed home or
+real-model workload was upgraded or qualified by these package tests.
 
-**Gate to upstream:** baseline and post-change measurements on the same
-workload, memory and latency regression tests, failure injection, clean stop
-and restart, and evidence-preserving recovery.
+Existing homes retain source and helper pins. Review their selected source
+revision, stage the normal runtime update, and verify the installed home
+after activation. Do not replace private installed files wholesale or infer
+target adoption from a successful repository build. Keep the prior revision
+available for rollback and retain task, session and acceptance evidence.
 
-## 4. Cross-assistant portability
+## Remaining release work
 
-See [CROSS-ASSISTANT-CONTINUITY.md](CROSS-ASSISTANT-CONTINUITY.md) and
-[examples/continuity/handoff.template.json](examples/continuity/handoff.template.json).
-The immediate public contribution is an explicit migration procedure for
-Gemini CLI, Code Assist and Gemini Apps exports, followed by reviewed project
-context and independent checks. Exporting transcripts is **not** equivalent to
-restoring project authority or importing live sessions across products.
+Continue the existing [parity issue](https://github.com/scruge1/stuaim/issues/79)
+for unported runtime behavior. Review the existing memory-observer and full
+profile drafts against the current source instead of opening duplicates.
+Branding and optional preview work are independent of these runtime repairs.
 
-## 5. Next publication sequence
+The known long session-bucket filename failure also needs its own portable
+reproduction and repair. Passing a test from a short temporary directory does
+not resolve a path that exceeds the target filesystem's component limit.
 
-1. **Documentation:** review this ledger, portable continuity procedure and
-   candidate handoff template. Confirm no private session bodies, credentials,
-   paths or internal source identifiers escaped. This is the current PR scope.
-2. **Pi hook port:** isolate the minimal tested changes from the private
-   candidate, retain source provenance in the private workzone, recreate
-   portable tests and check a clean installed public home before merging.
-3. **Resource planner:** publish only read-only capability/profiling contracts
-   first. Defer allocation, preemption and model cold-swapping until owner and
-   lease safety tests pass.
-4. **Real cross-assistant pilot:** have another assistant reconstruct one
-   pinned open-source example, run a reviewed task and obtain independent
-   acceptance. Record failures and correction cost as well as success.
-5. **Separate UI release:** qualify navigation, project persistence, settings,
-   permissions and file operations without exposing unfinished private
-   desktop components as installed features.
-
-This public project remains in early development. The current Linux x86_64
-bootstrap has the broadest support; Windows and macOS are explicitly smaller
-direct-install routes. See [GETTING-STARTED.md](GETTING-STARTED.md) and
-[RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md). No status in this file modifies
-those support boundaries.
+The earlier audit and merge history are retained in
+[PI-HARNESS-PARITY-2026-11.md](PI-HARNESS-PARITY-2026-11.md) and Git history.
+Use this dated reconciliation for current scope; do not use an old planning
+table as evidence that every item is still missing or has been completed.

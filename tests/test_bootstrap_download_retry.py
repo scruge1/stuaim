@@ -132,7 +132,7 @@ class NativeDownloadRetryTests(unittest.TestCase):
         # Transform timing only. Production's URL, HTTPS, resume, size, retry
         # selection and exact promotion code remain the actual download call.
         argv = list(map(str, argv))
-        for name, value in (('--connect-timeout', '.2'), ('--max-time', '3'), ('--retry-max-time', '4')):
+        for name, value in (('--connect-timeout', '0.2'), ('--max-time', '3'), ('--retry-max-time', '4')):
             argv[argv.index(name) + 1] = value
         self.assertEqual(timeout, 620)
         return b.command(argv, env=env, timeout=8)
@@ -218,7 +218,7 @@ class NativeDownloadRetryTests(unittest.TestCase):
         text = text.split(marker)[0] + '\nexit 0 # Native UV fragment only, before extraction\n'
         text = re.sub(r'^UV_SHA=.*$', 'UV_SHA=' + self.digest, text, count=1, flags=re.M)
         text = re.sub(r'^UV_URL=.*$', 'UV_URL=' + shlex.quote(server.url), text, count=1, flags=re.M)
-        text = text.replace('--connect-timeout 20 --max-time 555', '--connect-timeout .2 --max-time 3')
+        text = text.replace('--connect-timeout 20 --max-time 555', '--connect-timeout 0.2 --max-time 3')
         text = text.replace('--retry-max-time 45', '--retry-max-time 4')
         if trust:
             text = text.replace('curl -q --fail', 'curl -q --cacert ' + shlex.quote(str(self.cert)) + ' --fail')

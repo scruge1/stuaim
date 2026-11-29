@@ -126,6 +126,69 @@ class AgentHomeTests(unittest.TestCase):
         with self.assertRaises(home.HomeError):
             home.launch(self.root, [])
 
+    def test_mining_observation_sources_are_installed_and_hash_bound(self):
+        self.create()
+        manifest = json.loads((self.root / "runtime/runtime-manifest.json").read_text())
+        records = {item["path"]: item["sha256"] for item in manifest["files"]}
+        for relative in ("harness/research_observation.py", "adapters/pi/research/mining-call-observer.ts"):
+            with self.subTest(source=relative):
+                installed = self.root / "runtime" / relative
+                original = installed.read_bytes()
+                self.assertEqual(original, (home.ROOT / relative).read_bytes())
+                self.assertEqual(records[relative], home.digest(installed))
+                try:
+                    installed.write_bytes(original + b"\n# synthetic source drift\n")
+                    report = home.doctor(self.root)
+                    self.assertIn("runtime source changed: " + relative, report["failures"])
+                finally:
+                    installed.write_bytes(original)
+        self.assertEqual(home.doctor(self.root)["status"], "scaffolded")
+
+    def test_incomplete_mining_observation_source_refuses_before_home_creation(self):
+        required = ("harness/research_install.py", "harness/research_runtime.py",
+                    "harness/research_observation.py", "harness/web_research.py", "harness/web_browser.py",
+                    "adapters/pi/research/research-tools.ts", "adapters/pi/research/mining-call-observer.ts",
+                    "adapters/pi/project-workflow/pi_kanban.py")
+        for index, missing in enumerate(("harness/research_observation.py", "adapters/pi/research/mining-call-observer.ts")):
+            with self.subTest(missing=missing):
+                source = Path(self.temporary.name).resolve() / ("incomplete-research-" + str(index))
+                for relative in required:
+                    if relative == missing:
+                        continue
+                    file = source / relative
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    file.write_text("# Synthetic source-presence fixture\n")
+                with self.assertRaisesRegex(home.HomeError, "complete research runtime source"):
+                    home.scaffold(self.root, source=source, profile="agent", base_url="http://127.0.0.1:8080/v1",
+                                  model="test", offline=True)
+                self.assertFalse(self.root.exists())
+
+    def test_mining_observation_must_remain_in_installed_manifest(self):
+        self.create()
+        manifest_path = self.root / "runtime/runtime-manifest.json"
+        original_manifest = manifest_path.read_bytes()
+        config_path = self.root / "home.json"
+        original_config = config_path.read_bytes()
+        helper = self.root / "runtime/harness/research_runtime.py"
+        for missing in ("harness/research_observation.py", "adapters/pi/research/research-tools.ts",
+                        "adapters/pi/research/mining-call-observer.ts"):
+            with self.subTest(missing=missing):
+                manifest = json.loads(original_manifest)
+                manifest["files"] = [item for item in manifest["files"] if item["path"] != missing]
+                manifest_path.write_text(json.dumps(manifest))
+                config = json.loads(original_config)
+                config["runtime_manifest_sha256"] = home.digest(manifest_path)
+                config_path.write_text(json.dumps(config))
+                try:
+                    result = subprocess.run([sys.executable, "-I", "-B", str(helper), "--home", str(self.root)],
+                                            input="{}", capture_output=True, text=True, timeout=20)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    refusal = json.loads(result.stdout)
+                    self.assertIn("Mining observation source is missing from the runtime manifest", refusal["reason"])
+                finally:
+                    manifest_path.write_bytes(original_manifest)
+                    config_path.write_bytes(original_config)
+
     def test_missing_packages_are_not_reported_installed(self):
         home.scaffold(self.root, profile="full", base_url="http://localhost:8080/v1", model="test", offline=True)
         report = home.doctor(self.root)
