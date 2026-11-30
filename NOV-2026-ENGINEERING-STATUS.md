@@ -91,7 +91,7 @@ Pi 1.4/Hermes managed-child delivery fixture passed 23. Both native fixtures
 used synthetic responses with no network requests or model inference. The
 delivery-only run did not repeat the parent-loss process-kill qualification.
 
-The complete release command ran 1,110 Python tests, with 46 skips, and all
+The initial complete local release command ran 1,110 Python tests, with 46 skips, and all
 seven offline self-tests. It returned **failed**, with eight failing/erroring
 tests in its two unit-test groups. One was the published demo's controller
 source pin: the real capture workflow regenerated its evidence against the
@@ -104,12 +104,15 @@ The other seven failures have these recorded causes:
 | Affected checks | Finding | Release implication |
 | --- | --- | --- |
 | Four process-guard cleanup tests | This host exposes pidfds and process status but omits `/proc/<pid>/task/<tid>/children`. The existing descendant-discovery probe does not detect that restriction. A representative owned-descendant failure reproduces on both the unchanged public baseline and this candidate; the relevant source and tests are byte-identical. | Qualify on a host with the required interface, and separately repair the incomplete capability probe. Do not count this host as proof of process-tree cleanup. |
-| Two native session-owner tests | This Node 24.22.3 binary reports its process name as `MainThread`, while the existing owner recogniser requires a small set of Node/Pi names. Both tests fail identically on the unchanged baseline. | Owner recognition needs a separate compatibility repair and qualification. Other identity fields matching does not make the current recogniser pass. |
+| Two native session-owner tests | This Node 24.22.3 binary reports its process name as `MainThread`, while the previous owner recogniser required a smaller set of Node/Pi names. Both tests failed identically on the unchanged baseline. | A follow-up admits `MainThread` to candidate inspection while retaining the actual Node executable, CLI, UID and session checks. Explicit foreign/missing-executable controls and the existing real-Node cases qualify that repair. |
 | One local-CPU bootstrap test | The selected volume's total capacity is below the bootstrap's required 20 GiB free space. | Repeat on a sufficiently provisioned volume. The resource admission check remains enforced. |
 
-The complete release gate has not passed. The baseline comparisons identify
-pre-existing failures; they do not waive those checks. No installed home or
-real-model workload was upgraded or qualified by these package tests.
+The first public CI run on commit `41b32e1` passed the complete Windows release
+gate and reproduced only the two session-owner failures on Linux. That finding
+led to the follow-up above. Public requalification is tracked in
+[PR #99](https://github.com/scruge1/stuaim/pull/99); the initial local release
+result remains failed. Baseline comparisons do not waive checks. No installed
+home or real-model workload was upgraded or qualified by these package tests.
 
 Existing homes retain source and helper pins. Review their selected source
 revision, stage the normal runtime update, and verify the installed home

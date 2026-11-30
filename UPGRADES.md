@@ -5,6 +5,22 @@ and remaining adoption limits. Extend this file with later accepted changes.
 Keep private transcripts, machine locators, credentials, and generated run state
 out of the public repository. Git records the resulting commit after publication.
 
+## Recognise verified Node session owners named MainThread — 2026-11-29
+
+Parent: `41b32e1c351ccd929d73f02ff66376a5e905478a`.
+
+The first public Linux CI run reproduced two existing session-owner failures:
+a live Node CLI could report its process name as `MainThread` and be discarded
+before executable and session inspection. Admit that name to the initial
+candidate filter while retaining the existing actual Node executable check,
+same-UID ownership, native CLI identity, home/session binding, working directory
+and stable process-start checks. A process name alone cannot claim a bucket.
+
+Validation extends `tests/test_session_resume.py` with explicit `MainThread`
+recognition and refusal controls for a foreign or unavailable executable. The
+existing real-Node busy-session tests remain in place. No process is signalled,
+and the managed-writer lock and native-title handling retain their behavior.
+
 ## Reconstruct observed research calls — 2026-11-29
 
 Parent: `c8eb2878f4fbe3daf2c5a3e2addaa98788496fbc`.
