@@ -236,7 +236,7 @@ async function parentLoss() {
     check('reopen-original-history-conserved', hash(manager.getSessionFile()) === historyHash && !fs.existsSync(path.join(project, 'must-not-run.txt')));
   } finally { await restored.abort(); restored.dispose(); }
 }
-async function lifecycleJourney() {
+async function lifecycleJourney(continuation = false) {
   const participants = [], records = [];
   const participant = async (original = false) => {
     let current = session, journal = manager;
@@ -264,17 +264,36 @@ async function lifecycleJourney() {
       const raw = await wrapped.execute(id, input, new AbortController().signal);
       const changed = await runner.emitToolResult({ type: 'tool_result', toolCallId: id, toolName: name, input, ...raw, isError: raw.isError === true });
       const value = { ...raw, ...changed }; trace.push({ session_id: journal.getSessionId(), name, input, value });
+      journal.appendMessage({ role: 'toolResult', toolCallId: id, toolName: name,
+        content: value.content, details: value.details, isError: value.isError === true, timestamp: Date.now() });
       if (!allowError) assert.ok(!value.isError, name + ': ' + JSON.stringify(value));
       if (name === 'project_context') await runner.emitContext([{ role: 'toolResult', toolCallId: id, toolName: name,
         content: value.content, details: value.details, isError: false, timestamp: Date.now() }]);
       return value;
     };
     const routeExisting = async (text, task) => {
+      journal.appendMessage({ role: 'user', content: [{ type: 'text', text }], timestamp: Date.now() });
       await current.extensionRunner.emitInput(text, undefined, 'interactive');
       const pending = (await invoke('kanban_intake_status', {})).details.result.pending;
       return invoke('kanban_intake_route', { source_id: pending.at(-1).id,
         parts: [{ kind: task ? 'amend' : 'task', ...(task ? { task_id: task } : {}),
           summary: text, execute: true }] });
+    };
+    const ownerControl = async (control, text, cancel = []) => {
+      journal.appendMessage({ role: 'user', content: [{ type: 'text', text }], timestamp: Date.now() });
+      await current.extensionRunner.emitInput(text, undefined, 'interactive');
+      const sourceId = (await invoke('kanban_intake_status', {})).details.result.pending.at(-1).id;
+      return invoke('kanban_intake_route', { source_id: sourceId, parts: [{ kind: 'control', summary: text }],
+        control, ...(cancel.length ? { cancel_task_ids: cancel } : {}) });
+    };
+    const settle = async () => {
+      journal.appendMessage({ role: 'assistant', api: model.api, provider: model.provider, model: model.id,
+        content: [{ type: 'text', text: 'The original native phase is handed off; retained work is not replayed.' }],
+        stopReason: 'stop', timestamp: Date.now(), usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
+      current.refreshContext();
+      return current.extensionRunner.emitBoundary({ type: 'agent_before_settle', outcome: 'completed' },
+        entries => ({ contextEntries: [], contextMessages: [], llmMessages: [], pendingMessages: [], canContinue: entries.length > 0 }));
     };
     const ready = async () => {
       await invoke('agent_capabilities', {}); await invoke('system_tool_query', { terms: 'workflow lifecycle file outputs' });
@@ -292,7 +311,7 @@ async function lifecycleJourney() {
     const step = async (label, text, observed, criteria = ['bytes']) => {
       const output = label + '.txt';
       const input = { objective: 'Retain and independently check ' + label, cwd: project,
-        action: [python, '-c', `from pathlib import Path;assert Path(${JSON.stringify(observed)}).read_text()==${JSON.stringify(text)};Path(${JSON.stringify(output)}).write_text(${JSON.stringify(text)})`],
+        action: [python, '-c', `from pathlib import Path;assert Path(${JSON.stringify(observed)}).read_text()==${JSON.stringify(text)};assert not Path(${JSON.stringify(output)}).exists();Path(${JSON.stringify(output)}).write_text(${JSON.stringify(text)})`],
         verify: [python, '-c', `from pathlib import Path;raise SystemExit(0 if Path(${JSON.stringify(output)}).is_file() and Path(${JSON.stringify(output)}).read_text()==${JSON.stringify(text)} else 1)`],
         outputs: [output], acceptance_criteria: criteria };
       const result = await invoke('workflow_step', input), host = result.details.host;
@@ -300,7 +319,7 @@ async function lifecycleJourney() {
       records.push({ session_id: journal.getSessionId(), input, binding: host.binding, evidence: item });
       return item;
     };
-    return { session: current, manager: journal, invoke, ready, routeExisting, step };
+    return { session: current, manager: journal, invoke, ready, routeExisting, ownerControl, settle, step };
   };
   try {
     const implementer = await participant(true);
@@ -312,9 +331,18 @@ async function lifecycleJourney() {
     await implementer.invoke('kanban_select', { task_id: card });
     const frozen = await implementer.invoke('kanban_lifecycle_bind', { task_id: card, source_id: sourceId,
       goal: 'Produce the original fixture output and retain independent verification.',
-      criteria: [{ id: 'bytes', requirement: 'The final output equals the exact expected fixture text.' }],
+      criteria: [{ id: 'bytes', requirement: 'The final output equals the exact expected fixture text.' },
+        ...(continuation ? [{ id: 'witness', requirement: 'A separate declared witness retains the original expected fixture text.' }] : [])],
       reopen_trigger: 'Reopen if the original output or its evidence changes.' });
     check('original-native-source-contract-bound', frozen.details.ok === true);
+    const taskAlias = continuation ? 'fixture-original-task-alias' : card;
+    if (continuation) {
+      // Explicit non-authoritative navigation seed: source/card/claim authority
+      // still comes from the actual capture, native board and guarded tools.
+      const selection = [...implementer.manager.getBranch()].reverse().find(entry => entry.customType === 'pi-kanban-selection/v1').data;
+      implementer.manager.appendCustomEntry('pi-kanban-selection/v1', { ...selection, task: { taskId: taskAlias, cardId: card } });
+      await implementer.session.extensionRunner.emit({ type: 'session_tree' });
+    }
     const first = (await implementer.invoke('kanban_move', { task_id: card, transition: 'claim' })).details.result;
     await implementer.ready();
     fs.writeFileSync(path.join(project, 'source-fixture.txt'), 'original checked bytes\n', { flag: 'wx' });
@@ -323,7 +351,53 @@ async function lifecycleJourney() {
     check('workflow-observation-is-original-run-bound', records[0].binding.lifecycle.native_run_id === first.task.current_run_id
       && records[0].binding.lifecycle.phase === 'implementation'
       && records[0].binding.session_id === implementer.manager.getSessionId());
-    await implementer.invoke('kanban_move', { task_id: card, transition: 'request_review', summary: 'Original supplied predicate passed.', evidence: [firstProof] });
+    let activeImplementer = implementer, handedOff, resumed, additionalProof;
+    if (continuation) {
+      const originalReceipt = fs.readFileSync(firstProof.receipt_path), originalOutput = hash(path.join(project, 'implementation-first.txt'));
+      handedOff = (await implementer.invoke('kanban_move', { task_id: card, transition: 'handoff',
+        summary: 'The first original criterion has a settled verified receipt.',
+        next_action: 'Retain the original bytes and add the declared witness on this same card.', evidence: [firstProof] })).details.result;
+      const handoff = handedOff.lifecycle.continuation;
+      check('native-handoff-releases-only-original-run-with-frozen-evidence', handedOff.task.id === card
+        && handedOff.task.status === 'ready' && handedOff.task.current_run_id === null
+        && handedOff.original_transition.outcome === 'handed_off'
+        && handedOff.original_transition.native_run_id === first.task.current_run_id
+        && handedOff.original_transition.acceptance_granted === false
+        && handoff.status === 'available' && handoff.task_alias === taskAlias);
+      check('actual-handoff-settlement-stops-automatic-same-card-continuation', (await implementer.settle()).continue === false);
+      const immediate = await implementer.invoke('kanban_move', { task_id: card, transition: 'claim', resume_handoff_sha256: handoff.handoff_sha256 }, true);
+      check('old-phase-cannot-immediately-reclaim-its-handoff', immediate.isError === true);
+
+      activeImplementer = await participant();
+      await activeImplementer.invoke('project_admit', { project_root: project });
+      await activeImplementer.routeExisting('Continue the authorized original card from its durable handoff; preserve earlier effects and receipts.', card);
+      await activeImplementer.invoke('kanban_select', { task_id: card });
+      const recovered = (await activeImplementer.invoke('kanban_show', { task_id: card })).details.result.lifecycle.continuation;
+      check('fresh-native-session-recovers-original-handoff-alias-and-card', recovered.handoff_sha256 === handoff.handoff_sha256
+        && recovered.task_alias === taskAlias && recovered.from_run_id === first.task.current_run_id);
+      await activeImplementer.ownerControl('pause', 'Pause this original task before acquiring a new native claim.');
+      const paused = await activeImplementer.invoke('kanban_move', { task_id: card, transition: 'claim', resume_handoff_sha256: handoff.handoff_sha256 }, true);
+      check('actual-owner-pause-prevents-native-resume', paused.isError === true
+        && (await activeImplementer.invoke('kanban_show', { task_id: card })).details.result.task.current_run_id === null);
+      await activeImplementer.ownerControl('resume', 'Resume only the originally authorized same-card continuation.');
+      const missing = await activeImplementer.invoke('kanban_move', { task_id: card, transition: 'claim' }, true);
+      check('native-resume-requires-exact-handoff-acknowledgement', missing.isError === true);
+      resumed = (await activeImplementer.invoke('kanban_move', { task_id: card, transition: 'claim', resume_handoff_sha256: recovered.handoff_sha256 })).details.result;
+      check('acknowledged-resume-creates-new-native-run-on-original-card', resumed.task.id === card
+        && resumed.task.current_run_id !== first.task.current_run_id
+        && resumed.lifecycle.continuation.status === 'resumed'
+        && resumed.lifecycle.actor_session_id === activeImplementer.manager.getSessionId());
+      await activeImplementer.ready();
+      additionalProof = await activeImplementer.step('continuation-witness', 'original checked bytes\n', 'implementation-first.txt', ['witness']);
+      check('resumed-work-preserves-original-alias-and-receipt-without-replay', records.at(-1).binding.task_id === taskAlias
+        && fs.readFileSync(firstProof.receipt_path).equals(originalReceipt)
+        && hash(path.join(project, 'implementation-first.txt')) === originalOutput);
+      await activeImplementer.invoke('kanban_move', { task_id: card, transition: 'request_review',
+        summary: 'Both original criteria have current evidence across the acknowledged continuation.', evidence: [firstProof, additionalProof] });
+      await implementer.routeExisting('Check whether this earlier implementing session may claim review of its contributed evidence.', card);
+      const priorImplementer = await implementer.invoke('kanban_move', { task_id: card, transition: 'claim_review' }, true);
+      check('earlier-implementer-in-lineage-cannot-claim-independent-review', priorImplementer.isError === true);
+    } else await implementer.invoke('kanban_move', { task_id: card, transition: 'request_review', summary: 'Original supplied predicate passed.', evidence: [firstProof] });
     check('implementation-handoff-is-native-review', (await implementer.invoke('kanban_show', { task_id: card })).details.result.task.status === 'review');
     const self = await implementer.invoke('kanban_move', { task_id: card, transition: 'complete', evidence: [firstProof] }, true);
     check('implementation-cannot-self-accept', self.isError === true);
@@ -338,10 +412,13 @@ async function lifecycleJourney() {
     await reviewer.invoke('kanban_move', { task_id: card, transition: 'request_changes', reason: 'Retain a second explicit output witness for the original criterion.' });
     check('changes-return-same-card-to-original-implementation', (await reviewer.invoke('kanban_show', { task_id: card })).details.result.task.status === 'ready');
 
-    const second = (await implementer.invoke('kanban_move', { task_id: card, transition: 'claim' })).details.result;
-    const corrected = await implementer.step('implementation-corrected', 'original checked bytes\n', 'implementation-first.txt');
+    await activeImplementer.routeExisting('Apply the recorded review changes on this same original authorized card.', card);
+    const second = (await activeImplementer.invoke('kanban_move', { task_id: card, transition: 'claim' })).details.result;
+    const allCriteria = continuation ? ['bytes', 'witness'] : ['bytes'];
+    const corrected = await activeImplementer.step('implementation-corrected', 'original checked bytes\n',
+      continuation ? 'continuation-witness.txt' : 'implementation-first.txt', allCriteria);
     check('correction-has-new-original-task-run', second.task.id === card && second.task.current_run_id !== first.task.current_run_id);
-    await implementer.invoke('kanban_move', { task_id: card, transition: 'request_review', summary: 'The requested witness is retained for the original criterion.', evidence: [corrected] });
+    await activeImplementer.invoke('kanban_move', { task_id: card, transition: 'request_review', summary: 'The requested witness is retained for the original criterion.', evidence: [corrected] });
 
     const approver = await participant();
     await approver.invoke('project_admit', { project_root: project });
@@ -349,35 +426,102 @@ async function lifecycleJourney() {
     await approver.invoke('kanban_select', { task_id: card });
     await approver.invoke('kanban_move', { task_id: card, transition: 'claim_review' });
     await approver.ready();
-    const independent = await approver.step('independent-review', 'original checked bytes\n', 'implementation-corrected.txt');
+    const independent = await approver.step('independent-review', 'original checked bytes\n', 'implementation-corrected.txt', allCriteria);
     check('review-evidence-binds-separate-session-and-original-implementation', records.at(-1).binding.session_id !== implementer.manager.getSessionId()
       && records.at(-1).binding.lifecycle.phase === 'review'
       && records.at(-1).binding.lifecycle.implementation_run_id === second.task.current_run_id
       && independent.receipt_sha256 !== corrected.receipt_sha256);
-    const accepted = (await approver.invoke('kanban_move', { task_id: card, transition: 'complete',
+    let finalApprover = approver, reviewHandedOff, reviewResumed;
+    if (continuation) {
+      const originalReviewReceipt = fs.readFileSync(independent.receipt_path), originalReviewOutput = hash(path.join(project, 'independent-review.txt'));
+      const originalReviewRun = records.at(-1).binding.lifecycle.native_run_id;
+      const originalReviewAlias = records.at(-1).binding.task_id;
+      reviewHandedOff = (await approver.invoke('kanban_move', { task_id: card, transition: 'handoff',
+        summary: 'The independent review predicate has settled with its original receipt.',
+        next_action: 'Resume this same independent review and complete using the unchanged inherited review receipt.',
+        evidence: [independent] })).details.result;
+      const reviewHandoff = reviewHandedOff.lifecycle.continuation;
+      check('native-review-handoff-preserves-original-implementation-and-review-receipt', reviewHandedOff.task.id === card
+        && reviewHandedOff.task.status === 'review' && reviewHandedOff.task.current_run_id === null
+        && reviewHandedOff.original_transition.outcome === 'handed_off'
+        && reviewHandedOff.original_transition.phase === 'review'
+        && reviewHandedOff.original_transition.native_run_id === originalReviewRun
+        && reviewHandedOff.original_transition.acceptance_granted === false
+        && reviewHandoff.phase === 'review' && reviewHandoff.from_run_id === originalReviewRun
+        && reviewHandoff.implementation_run_id === second.task.current_run_id
+        && reviewHandoff.status === 'available' && reviewHandoff.task_alias === originalReviewAlias);
+      check('actual-review-handoff-settlement-stops-old-review-phase', (await approver.settle()).continue === false);
+
+      finalApprover = await participant();
+      await finalApprover.invoke('project_admit', { project_root: project });
+      await finalApprover.routeExisting('Resume this original independent review from its durable handoff and unchanged evidence; do not rerun effects.', card);
+      await finalApprover.invoke('kanban_select', { task_id: card });
+      const recoveredReview = (await finalApprover.invoke('kanban_show', { task_id: card })).details.result.lifecycle.continuation;
+      check('fresh-native-review-session-recovers-exact-handoff-and-implementation', recoveredReview.handoff_sha256 === reviewHandoff.handoff_sha256
+        && recoveredReview.task_alias === originalReviewAlias && recoveredReview.phase === 'review'
+        && recoveredReview.implementation_run_id === second.task.current_run_id
+        && finalApprover.manager.getSessionId() !== approver.manager.getSessionId());
+      reviewResumed = (await finalApprover.invoke('kanban_move', { task_id: card, transition: 'claim_review',
+        resume_handoff_sha256: recoveredReview.handoff_sha256 })).details.result;
+      const resumedReviewSelection = [...finalApprover.manager.getBranch()].reverse()
+        .find(entry => entry.customType === 'pi-kanban-selection/v1')?.data?.task;
+      check('acknowledged-review-resume-keeps-phase-and-original-implementation', reviewResumed.task.id === card
+        && reviewResumed.task.current_run_id !== originalReviewRun
+        && reviewResumed.lifecycle.phase === 'review'
+        && reviewResumed.lifecycle.implementation_run_id === second.task.current_run_id
+        && reviewResumed.lifecycle.actor_session_id === finalApprover.manager.getSessionId()
+        && reviewResumed.lifecycle.continuation.status === 'resumed'
+        && resumedReviewSelection?.taskId === originalReviewAlias && resumedReviewSelection.cardId === card);
+      check('review-resume-preserves-original-receipt-and-effect-without-replay', fs.readFileSync(independent.receipt_path).equals(originalReviewReceipt)
+        && hash(path.join(project, 'independent-review.txt')) === originalReviewOutput && records.length === 4);
+    }
+    const accepted = (await finalApprover.invoke('kanban_move', { task_id: card, transition: 'complete',
       summary: 'Independent literal fixture verifier passed for the original criterion.', evidence: [independent] })).details.result;
     check('same-original-card-reaches-native-done-after-separate-review', accepted.task.id === card && accepted.task.status === 'done');
+    if (continuation) check('resumed-review-completes-with-inherited-original-evidence', accepted.original_transition.phase === 'review'
+      && accepted.original_transition.native_run_id === reviewResumed.task.current_run_id
+      && accepted.original_transition.actor_session_id === finalApprover.manager.getSessionId()
+      && accepted.original_transition.outcome === 'completed'
+      && records.at(-1).binding.lifecycle.native_run_id === reviewHandedOff.original_transition.native_run_id
+      && records.at(-1).binding.session_id === approver.manager.getSessionId());
     check('frozen-goal-and-criteria-retained-across-changes', accepted.lifecycle.baseline_sha256 === before.lifecycle.baseline_sha256
       && valueHash(accepted.lifecycle.baseline) === valueHash(before.lifecycle.baseline));
     const observations = accepted.comments.filter(item => item.author.startsWith('pi-lifecycle:'))
       .map(item => JSON.parse(item.body)).filter(item => item.kind === 'observation');
-    check('actual-native-observations-match-only-original-workflow-calls', observations.length === 3
+    const expectedSteps = continuation ? 4 : 3;
+    check('actual-native-observations-match-only-original-workflow-calls', observations.length === expectedSteps
       && records.every(record => observations.filter(item => item.tool_call_id === record.binding.tool_call_id
         && item.actor_session_id === record.binding.session_id).length === 1));
-    check('exactly-three-supervised-steps-without-action-replay', records.length === 3
-      && fs.readdirSync(path.join(project, '.pi-workflow'), { withFileTypes: true }).filter(item => item.isDirectory()).length === 3);
+    check('exact-supervised-step-count-without-action-replay', records.length === expectedSteps
+      && fs.readdirSync(path.join(project, '.pi-workflow'), { withFileTypes: true }).filter(item => item.isDirectory()).length === expectedSteps);
+    if (continuation) {
+      const board = (await finalApprover.invoke('kanban_list', {})).details.result;
+      check('continuation-never-created-a-replacement-card', board.tasks.length === 1 && board.tasks[0].id === card);
+      await activeImplementer.ownerControl('preserve', 'Cancel this completed original source scope; preserve all native history.', [card]);
+      const cancelled = await activeImplementer.invoke('kanban_move', { task_id: card, transition: 'claim' }, true);
+      const cancellationState = (await activeImplementer.invoke('kanban_intake_status', {})).details.result;
+      const cancellationRoute = [...activeImplementer.manager.getBranch()].reverse()
+        .find(entry => entry.customType === 'pi-request-routed/v1' && entry.data.cancel_task_ids?.includes(card));
+      check('actual-owner-cancellation-does-not-release-or-reclaim-native-history', cancelled.isError === true
+        && cancelled.content?.some(item => item.type === 'text' && item.text.includes('source-authorized scope'))
+        && !cancellationState.queue.some(item => item.task === card) && Boolean(cancellationRoute)
+        && (await finalApprover.invoke('kanban_show', { task_id: card })).details.result.task.status === 'done');
+    }
     check('lifecycle-native-sdk-errors-empty', errors.length === 0);
     check('lifecycle-journey-has-no-model-or-network-calls', payloads.length === 0);
-    write(path.join(evidence, 'lifecycle-journey.json'), { card, source_id: sourceId,
+    write(path.join(evidence, continuation ? 'continuation-journey.json' : 'lifecycle-journey.json'), { card, source_id: sourceId,
       implementation_session: implementer.manager.getSessionId(), review_session: reviewer.manager.getSessionId(),
-      approval_session: approver.manager.getSessionId(), original: before, final: accepted, records, observations,
-      native_session_files: [implementer, reviewer, approver].map(item => item.manager.getSessionFile()),
+      approval_session: finalApprover.manager.getSessionId(), original: before, final: accepted, records, observations,
+      ...(continuation ? { original_task_alias: taskAlias, continuation_session: activeImplementer.manager.getSessionId(),
+        review_handoff_session: approver.manager.getSessionId(), handed_off: handedOff, resumed,
+        review_handed_off: reviewHandedOff, review_resumed: reviewResumed } : {}),
+      native_session_files: [...new Set([implementer, activeImplementer, reviewer, approver, finalApprover])].map(item => item.manager.getSessionFile()),
       scope: 'Actual Pi SDK hooks, distinct native sessions, Hermes866 claims/review/changes/completion and portable supervisor receipts. Scripted literal fixture predicates and explicit memory readiness; no semantic reviewer quality, model inference, installed-home or live-task adoption claim.' });
   } finally { for (const current of participants) { await current.abort(); current.dispose(); } }
 }
 try {
-  if (options.case === 'lifecycle') {
-    await lifecycleJourney();
+  if (['lifecycle', 'continuation'].includes(options.case)) {
+    await lifecycleJourney(options.case === 'continuation');
   } else if (options.case === 'projection') {
     assert.ok(options.prepared && options.session, 'Use a previously qualified ready owned fixture; no fresh initialization');
     const historyHash = hash(options.session);
@@ -588,12 +732,14 @@ try {
     installed_source_sha256: Object.fromEntries(['adapters/pi/project-workflow/pi-kanban.ts',
       'adapters/pi/project-workflow/everyday-workflow.ts', 'adapters/pi/project-workflow/everyday_workflow.py',
       'adapters/pi/project-workflow/project_closeout.py', 'adapters/pi/project-workflow/pi_kanban.py',
-      ...(options.case === 'lifecycle' ? ['adapters/pi/project-workflow/project_lifecycle.py'] : [])]
+      'adapters/pi/intake/request-intake-138.ts', 'adapters/pi/project-workflow/kanban-reply-projector.mjs',
+      ...(['lifecycle', 'continuation'].includes(options.case) ? ['adapters/pi/project-workflow/project_lifecycle.py'] : [])]
       .map(name => [name, hash(path.join(runtime, name))])),
     source_sha256: Object.fromEntries(['adapters/pi/project-workflow/managed-child.ts', 'adapters/pi/project-workflow/pi-kanban.ts',
       'adapters/pi/project-workflow/everyday-workflow.ts', 'adapters/pi/project-workflow/everyday_workflow.py',
       'adapters/pi/project-workflow/project_closeout.py', 'adapters/pi/project-workflow/pi_kanban.py',
-      ...(options.case === 'lifecycle' ? ['adapters/pi/project-workflow/project_lifecycle.py'] : []),
+      'adapters/pi/project-workflow/kanban-reply-projector.mjs',
+      ...(['lifecycle', 'continuation'].includes(options.case) ? ['adapters/pi/project-workflow/project_lifecycle.py'] : []),
       'adapters/pi/intake/request-intake-138.ts'].map(name => [name, hash(path.join(source, name))])),
     checks, trace, payloads, elapsed_seconds: (Date.now() - started) / 1000, actual_network_requests: 0 });
   for (const name of Object.keys(process.env)) if (!(name in originalEnv)) delete process.env[name]; Object.assign(process.env, originalEnv);

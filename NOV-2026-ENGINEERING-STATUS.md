@@ -1,17 +1,51 @@
 # November 2026 engineering status
 
 **Reviewed:** 30 November 2026
-**Current update parent:** `caf09f4f4569793b4123fd9ec4c60fddf13adb12`
-(merged PR #100).
+**Current update parent:** `e14cd253215caa31887d3b402b090e3f7a82b0a7`
+(merged PR #101).
 **Earlier reconciliation baseline:** `c8eb2878f4fbe3daf2c5a3e2addaa98788496fbc`
 (9 November 2026).
 **Scope:** reconcile portable source with work since the previous public
 update. A source port, a package test and adoption by an installed home are
 different milestones.
 
-## Frozen criteria and native review — 30 November
+## Same-card handoff and continuation — 30 November
 
-The next slice connects the original task binding to the existing Hermes
+The portable adapter now lets a Pi session hand off its settled work and another session
+continue on the original card. It extends the existing lifecycle adapter and
+the pinned Hermes transaction, run and event primitives. It does not import
+the private dispatcher or add a new scheduling service.
+
+A handoff retains the original baseline, phase, claim and run, a concrete next
+action, and verified evidence with its original provenance. Resumption uses
+the existing claim operation and acknowledges the exact handoff hash. Receipt
+and output bytes are rechecked; old work is not relabelled as a new session's
+execution. Selective criterion revisions still invalidate only affected
+coverage. Independent review excludes every contributing implementation
+session in the accepted handoff lineage.
+
+The host must finish auditing admitted work before ending its phase. An
+unresolved effect, pending owner input, pause or cancellation retains the
+existing hold. A cooperative handoff needs at least one newly observed
+successful operation in the current run; that structural progress check does
+not establish useful semantic progress. Its current native transition receipt
+suppresses immediate automatic continuation by the old session. Historical
+transcript text cannot recreate that process-local boundary or release a
+successor's claim.
+Only actual owner input or explicit resume clears the established boundary;
+extension-generated input and model/session lifecycle events retain it.
+
+Later private source recovery distinguishes an installed phase-exit repair
+from subsequent held recovery attempts. A successful module install or a
+diagnostic snapshot does not establish that an original blocked task resumed
+or completed. The private dispatcher differs from the public Hermes pin even
+where the database modules match. This portable slice keeps Hermes866 and
+leaves automatic worker dispatch, evaluator-outage retries, process-exit
+reconciliation and real-use adoption as separate work.
+
+## Frozen criteria and native review — 30 November (PR #101)
+
+PR #101 connects the original task binding to the existing Hermes
 claim and review APIs. An opt-in lifecycle contract retains the captured owner
 request, full card definition, goal, criteria and reopen trigger. Plan changes
 are appended to the same card and invalidate the named criterion revisions.
@@ -38,7 +72,7 @@ The lifecycle port therefore keeps `866332bfb52c46e543143b2620a9aeee8bce9c77`.
 
 ## Original task binding and closeout — 30 November
 
-The next portable lifecycle slice extends the existing Pi coordinator and
+PR #100 extends the existing Pi coordinator and
 supervisor. Admission captures the actual session/call, original project and
 card, submitted input and full current task definition. The supervisor pins
 that binding in its existing contract and plan. A delayed result is audited
@@ -106,7 +140,7 @@ environment. It is not installed by this public update.
 | Workstream | Evidence and useful behavior to retain | Remaining public integration |
 | --- | --- | --- |
 | Task lifecycle and definition of done | Original operation/card/definition binding, frozen criteria, selective revisions, native run ownership and separate-session review are adapted to the portable workflow. Closeout remains verified guidance. | Qualify useful work and adoption in the intended installed home. Preserve uncertain claims without replaying an effect. Native structural evidence does not prove the completeness of the criteria or the semantic quality of a reviewer. |
-| Continuous native work | The recovered 30 November source includes same-card budget yields, durable handoffs, narrowly classified judge-outage retries and hash-bound artifact review. Controlled native fixtures exercise multiple real worker processes. The relevant board API source matches the current Hermes pin. | Adapt the remaining dispatcher/goal-loop changes through the existing public route; an upstream dependency bump is not established as necessary. Preserve cancellation, owner pause, crash and no-progress holds. Live missing-manifest/reviewer-receipt holds show that gate correctness does not establish autonomous compliance or completed useful work. |
+| Continuous native work | The portable Pi adapter now carries explicit same-card handoffs and original receipt lineage across native claims. Private source also contains dispatcher budget yields, evaluator-outage retries and phase-exit repairs; those dispatcher bytes differ from public Hermes866. | Qualify real use and any later scheduling integration through the existing route. Keep owner pause/cancel and uncertain effects held. Controlled native transitions do not establish worker-process exit parity, semantic progress or autonomous completion. |
 | Research freshness | Local intake work preserves original observation dates, recovers indexing and acknowledgement failures, and avoids duplicate research jobs. | Adapt the existing public research request/outcome path and test stale evidence, delayed indexing and recovery without a second generation or rewritten receipt. |
 | Model and GPU planning | Model-specific KV accounting, context slots, model settings and GPU/RAM offload have been investigated and exercised locally. | Publish reproducible capability and measurement contracts. Reservation, drain, swap and resume must use the selected owner's resource manager. Loaded weights alone do not establish an active request; low sampled utilization alone does not grant permission to evict a model. |
 | Research synthesis and lessons | The observed-call repair makes execution reconstructable. | Candidate comparison, critique, assessment, synthesis and lesson applicability at the point of use remain separate integration work. Observations do not establish factual truth or independent model families. |
@@ -133,7 +167,46 @@ their exact runtime packages; a skipped native fixture is not a pass. The
 research observation fixture uses controlled provider responses, and the
 managed-child fixture tests delivery and cleanup without a real model.
 
-### 30 November native lifecycle and review qualification
+### 30 November same-card continuation qualification
+
+Thirty-three focused lifecycle tests pass with a transactional SQLite protocol
+fixture and real supervisor receipts. They cover implementation and review
+handoffs, selective criterion changes, original aliases, contributor exclusion,
+owner races, a retried commit, failed rollback and postcommit uncertainty.
+The host fixtures pass 61 lifecycle controls and 26 projection controls. The
+16-test conversation/intake suite and existing workflow-binding regressions
+also pass. Repository Ruff, whitespace checks and all seven offline self-tests
+pass.
+
+The actual Pi1.4/Hermes866 continuation journey passes 31 controls on the frozen
+executable source. One original card crosses six native runs and five distinct
+SDK sessions, with four actual supervisor receipts and four workflow admissions.
+Implementation and review both hand off and resume using exact acknowledgements.
+The final review run completes with the earlier review's original receipt and
+does not execute another workflow action. The fixture makes no model or network
+calls; its predicates and memory-readiness event are explicit controlled inputs.
+
+Independent read-only verification checks the native SQLite history, session
+journals, receipt/spec/plan bindings and both continuation edges. All 156
+installed manifest entries match their pinned bytes. The original definition,
+baseline and receipt attribution remain intact. Actual owner pause prevents an
+otherwise eligible resume. The terminal cancellation control specifically proves
+that intake exclusion preserves completed history; focused intake cases cover
+eligible-scope cancellation.
+
+Earlier fixture attempts are retained. The first passed 25 implementation
+continuation controls. The second exposed a test assumption that a review
+session would reuse the implementation's navigation label. The native review
+handoff correctly kept its own original binding. The final fixture derives
+each phase's expected alias from that actual binding; production code did not
+change between these native attempts.
+
+Complete Linux and Windows release gates qualify the published head through the
+existing workflow. These controlled results establish structural continuation;
+real-model quality, automatic worker-process exit and installed-home adoption
+remain separate.
+
+### 30 November native lifecycle and review qualification (PR #101)
 
 Nineteen lifecycle tests pass with a transactional SQLite board protocol double
 and real supervisor receipts. They cover original-source refusal, frozen
@@ -158,8 +231,9 @@ natural autonomous compliance or installed-home adoption.
 
 The final runtime manifest and its home pin match. The only source difference
 introduced while that fixture ran was a README clarification of the attachment
-boundary; its executable source hashes match this update. The complete release
-workflow must still qualify the published commit on Linux and Windows.
+boundary; its executable source hashes match PR #101. Both complete release
+gates subsequently passed for its reviewed head in
+[run 46422502976](https://github.com/scruge1/stuaim/actions/runs/46422502976).
 
 The full local gate ran 1,156 Python tests and all seven offline self-tests.
 Its result was failed. One wrapper still expected 21 projector controls after
@@ -167,8 +241,8 @@ the suite grew to 23; that expectation was corrected and the focused wrapper
 passed. The remaining five failures are four process-tree checks requiring
 the missing procfs children interface and the local-CPU bootstrap's 20 GiB
 free-space requirement. The larger workspace volume was used for this run.
-The process and capacity guards remain unchanged; the independent CI gates
-must qualify the final commit on their supported hosts.
+The process and capacity guards remained unchanged; the independent CI gates
+qualified that final commit on their supported hosts.
 
 ### 30 November original-operation qualification (PR #100)
 

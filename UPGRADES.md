@@ -5,6 +5,66 @@ and remaining adoption limits. Extend this file with later accepted changes.
 Keep private transcripts, machine locators, credentials, and generated run state
 out of the public repository. Git records the resulting commit after publication.
 
+## Continue settled work on the original card — 2026-11-30
+
+Parent: `e14cd253215caa31887d3b402b090e3f7a82b0a7`.
+
+The lifecycle previously required completion receipts from the current native
+run. Releasing work to another session therefore lacked a qualified way to
+reuse earlier evidence. A caller could also confuse a successor's current card
+state with the outcome of its own phase-ending transition.
+
+The existing Pi lifecycle now supports an explicit `handoff`. Its host-only
+settlement binds the current native run and actual observed calls after their
+results and audits finish. Under one guarded native write transaction, the
+adapter ends only the original run, preserves failure and blocker history,
+and returns the original card to its implementation or review phase. It uses
+the existing pinned native run/event primitives; no new database schema,
+dispatcher or queue is added.
+
+The current handoff is acknowledged by hash through the existing `claim` or
+`claim_review` operation. Carried receipts retain their original observations,
+sessions, calls, native runs and criterion revisions. The existing supervisor
+verifier rechecks them before reuse. Only the explicit handoff lineage is
+eligible; unrelated historical receipts do not gain authority. A later plan
+change still invalidates only the affected criteria. A reviewer must be
+separate from every contributing implementation session.
+
+Phase-ending operations return a bounded receipt for their original committed
+run and event. The host's settlement boundary comes only from the actual current
+invocation/result, and suppresses immediate re-entry by the old session. It
+does not reconstruct a fresh boundary from stored transcript text, infer a
+release from the card's latest status, or disturb a successor already claimed
+by another session. Unsettled calls, changed custody, pending input and the
+existing owner pause/cancel controls retain their holds. A cooperative yield
+without newly observed work is refused rather than creating empty successors.
+
+This adapts the reusable phase-exit invariants from the recovered private
+runtime while retaining Hermes `866332bfb52c46e543143b2620a9aeee8bce9c77`.
+The private dispatcher, evaluator-outage retry policy and live recovery scripts
+remain separate. No live installed home is patched by this source update.
+
+Qualification passes 33 focused lifecycle tests, 61 coordinator controls,
+26 projection controls, the conversation/intake and existing binding regressions,
+all seven offline self-tests, repository Ruff and whitespace checks. The actual
+Pi1.4/Hermes866 journey passes 31 controls on one original card through six native
+runs and five sessions. Four original supervised actions suffice for both
+implementation and review handoff/resume; the final review consumes its inherited
+receipt without another action. Independent read-only checks confirm native
+events, original receipt/spec/plan bindings and all 156 installed manifest files.
+
+Review caught an input-origin defect before native qualification: extension
+input could clear an established phase boundary. Only actual owner input or
+explicit resume now clears it; other lifecycle events invalidate pending
+admission while retaining that boundary. The native fixture also preserves a
+failed alias assertion from its review extension. The corrected test uses each
+phase's actual binding; no production change or action replay repaired that
+fixture result.
+
+The complete platform gates run on the published head. Scripted predicates
+establish structural continuity and effect preservation; semantic reviewer
+quality and autonomous useful work need their own real-use qualification.
+
 ## Freeze original criteria through native implementation and review — 2026-11-30
 
 Parent: `caf09f4f4569793b4123fd9ec4c60fddf13adb12`.

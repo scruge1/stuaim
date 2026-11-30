@@ -81,6 +81,7 @@ type State = { mode: 'running' | 'paused' | 'blocked' | 'waiting' | 'complete'; 
     artifact_id: string; content_scope: string; coverage: string } };
 type Bindings = { project: () => Project | null; task: () => string | null; child?: () => string | undefined;
   select: (id: string) => void; failed: () => boolean;
+  phaseBoundary?: (ctx: any) => boolean; ownerResume?: () => void;
   call: (request: Record<string, unknown>, signal?: AbortSignal) => Promise<any> };
 
 export function registerRequestIntake(pi: ExtensionAPI, bindings: Bindings) {
@@ -661,7 +662,7 @@ export function registerRequestIntake(pi: ExtensionAPI, bindings: Bindings) {
     for (const item of work) if (!state.queue.some(x => x.root === item.root && x.task === item.task)) state.queue.push(item);
     state.queue = state.queue.filter(x => !cancellations.includes(x.task));
     if (intent.control === 'pause') { state.mode = 'paused'; state.reason = 'User pause/control: ' + params.parts.map((x: Part) => x.summary).join('; '); }
-    if (intent.control === 'resume') { state.mode = 'running'; state.reason = 'Explicit user resume'; delete state.wait; delete state.next_action; }
+    if (intent.control === 'resume') { state.mode = 'running'; state.reason = 'Explicit user resume'; delete state.wait; delete state.next_action; bindings.ownerResume?.(); }
     if (work.length && !['paused', 'blocked', 'waiting'].includes(state.mode)) state.mode = 'running';
     if (state.conversation?.source_id === capture.id) {
       state.conversation.phase = work.length > 0 || intent.control === 'resume' ? 'execution' : 'discussion';
@@ -927,6 +928,9 @@ export function registerRequestIntake(pi: ExtensionAPI, bindings: Bindings) {
     // makes it false; the custom_message below supplies the required next context.
     // Pi revalidates canContinue after committing drafts and still owns abort handling.
     if (event.outcome !== 'completed' || event.continue || event.context.pendingMessages?.length || userInputPending(ctx)) return;
+    // Only the coordinator's current actual native transition may stop this
+    // phase. Historical text is not restored as a fresh settlement boundary.
+    if (bindings.phaseBoundary?.(ctx)) return;
     const stop = (reason: string) => {
       // Intake diagnostics must not replace an explicit pause or an unresolved failure.
       if (state.mode !== 'paused' && state.mode !== 'blocked' && state.mode !== 'waiting') state.reason = reason;
@@ -1012,7 +1016,7 @@ export function registerRequestIntake(pi: ExtensionAPI, bindings: Bindings) {
   pi.registerCommand('work-pause', { description: 'Pause automatic work without removing queued tasks',
     handler: async (_args, ctx) => { state.mode = 'paused'; state.reason = 'User /work-pause; resume: /work-resume'; save(); ctx.ui.notify(state.reason, 'info'); } });
   pi.registerCommand('work-resume', { description: 'Allow retained work on the next user turn; does not start inference',
-    handler: async (_args, ctx) => { state.mode = 'running'; state.reason = 'User /work-resume'; delete state.wait; delete state.next_action; state.requests = 0; state.started = Date.now(); state.stalls = 0; save(); ctx.ui.notify(state.reason, 'info'); } });
+    handler: async (_args, ctx) => { state.mode = 'running'; state.reason = 'User /work-resume'; delete state.wait; delete state.next_action; state.requests = 0; state.started = Date.now(); state.stalls = 0; bindings.ownerResume?.(); save(); ctx.ui.notify(state.reason, 'info'); } });
   pi.registerCommand('work-status', { description: 'Show retained work and pending intake without inference',
     handler: async (args, ctx) => {
       if (args.trim() !== 'evaluate') { ctx.ui.notify(JSON.stringify(status()), 'info'); return; }
@@ -1026,6 +1030,42 @@ export function registerRequestIntake(pi: ExtensionAPI, bindings: Bindings) {
   // Host-only capability. Delegated task prose is never inserted as fresh owner input.
   // Reuse the retained packet and current source scope; expose no grant tool/schema.
   return {
+    async lifecycleGrant(ctx: any, taskId: string) {
+      const session = ctx.sessionManager.getSessionId(), before = stamp();
+      const project = bindings.project();
+      const current = () => {
+        if (!alive || !project || !taskId || bindings.task() !== taskId || bindings.failed()
+            || ctx.signal?.aborted || ctx.sessionManager.getSessionId() !== session || stamp() !== before
+            || pending().length || conversationHeld() || state.mode !== 'running' || state.wait
+            || userInputPending(ctx) || bindings.child?.()
+            || unresolvedChildCalls(ctx.sessionManager.getBranch(), project.root).length)
+          throw new Error('Native lifecycle work requires unchanged source-authorized scope; pause, cancellation, input and unresolved work remain held');
+      };
+      current();
+      const packet = await projectPacket(ctx);
+      current();
+      if (!packet.coverage.complete || packet.coverage.truncated || packet.coverage.missing.length
+          || blockedTaskIds(packet).has(taskId))
+        throw new Error('Native lifecycle work requires a complete retained source and resolved task dependencies');
+      const selected = packet.tasks.find((item: any) => item.id === taskId);
+      const source = selected && captures.get(selected.source);
+      if (!selected || !source || !['interactive', 'rpc'].includes(source.source))
+        throw new Error('Native lifecycle work requires its actual captured owner source');
+      let cursor = selected, admitted = false, inQuestionScope = !validQuestionReturn();
+      const visited = new Set<string>();
+      for (let depth = 0; cursor && depth < 64; depth++) {
+        if (visited.has(cursor.id) || cursor.project_root !== project!.root || cursor.source !== selected.source
+            || packet.excluded.some((item: any) => item.task === cursor.id && item.source === cursor.source)) break;
+        visited.add(cursor.id);
+        if (state.question_return?.work.some(work => work.root === project!.root
+            && work.task === cursor.id && work.source === cursor.source)) inQuestionScope = true;
+        if (packet.anchors.some((item: any) => item.task === cursor.id && item.source === cursor.source)) { admitted = true; break; }
+        cursor = packet.tasks.find((item: any) => item.id === cursor.parent);
+      }
+      if (!admitted || !inQuestionScope)
+        throw new Error('Selected lifecycle card is outside the actual retained owner scope');
+      return { verify: current };
+    },
     async childGrant(ctx: any) {
       const scope = researchScope(ctx), session = ctx.sessionManager.getSessionId();
       const project = bindings.project(), task = bindings.task();

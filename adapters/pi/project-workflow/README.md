@@ -169,8 +169,10 @@ their existing meaning.
 5. Request review through `kanban_move` with `transition: "request_review"`
    with a summary of the checks and an evidence list. Each entry names `receipt_path`, `receipt_sha256` and
    `criteria`. The receipts must come from actual observed operations in this
-   implementation run and cover every current criterion exactly once.
-6. A different Pi session selects the same card and uses `"claim_review"`.
+   implementation run or its explicitly acknowledged handoff lineage, and
+   cover every current criterion exactly once.
+6. A Pi session separate from all contributing implementers selects the same
+   card and uses `"claim_review"`.
    It can return a concrete reason through `"request_changes"`, preserving
    the original card and native history. To approve, it executes its review
    through `workflow_step`, then supplies a review summary and distinct current
@@ -191,6 +193,41 @@ post-commit error can leave a native effect already committed; do not repeat
 the operation to find out. This path adds no worker dispatcher or background
 claim cleanup. Automatic reopening, legacy-source reconciliation and
 repository-backed completion contracts require their own reviewed integration.
+
+### Handoff and continuation on the same card
+
+Use `kanban_move` with `transition: "handoff"` when the current session needs
+to end its phase before the original task is complete. Supply a bounded
+`summary`, a concrete `next_action`, and an optional `evidence` list using the
+same receipt-path/hash/criteria entries as review. Evidence may cover a subset
+of the criteria. At least one successful operation must have been observed in
+the current run; an intermediate operation with no claimed criterion coverage
+still counts as an observed operation, not proof of semantic progress.
+
+The host supplies settlement from its actual native session and admitted
+workflow results. The model cannot supply this host envelope. Every admitted
+call must have finished and its result audit must have settled. Pending work,
+uncertain cleanup, a changed claim, pending owner input, pause or cancellation
+holds the transition. A successful handoff ends only that original run and
+keeps the original card, definition, criteria, history and failure counters.
+It returns implementation to `ready` and review to `review`.
+
+Read the card's current continuation view before resuming. Use the existing
+`"claim"` or `"claim_review"` transition with `resume_handoff_sha256` equal to
+that handoff's hash. A stale acknowledgement is refused. The new claim creates
+a fresh native run on the same card; it does not create another task. Carried
+evidence is reverified with its original actor, call, run and criterion revisions.
+Do not rerun an already committed action merely to obtain a new receipt.
+
+The current phase-ending receipt stops the old session's immediate automatic
+continuation. It identifies the original committed run even if a successor is
+already running by the time the result arrives. This stop is process-local:
+loading old tool text cannot create a fresh release or completion signal.
+An unresolved operation after reload stays held for evidence reconciliation.
+
+This is explicit continuation through the existing Pi tools. It does not start
+another worker, implement automatic context-budget scheduling, clear owner
+controls, or grant completion merely because a handoff succeeded.
 
 `tool_knowledge.py` builds a hash-bound SQLite FTS catalog from maintained JSONL
 capability registries. `system-tool-knowledge.ts` exposes read-only query and

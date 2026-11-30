@@ -61,6 +61,7 @@ TRANSITIONS = {
     "claim",
     "claim_review",
     "heartbeat",
+    "handoff",
 }
 
 
@@ -521,14 +522,14 @@ def execute(request: Mapping[str, Any], *, host=None) -> dict[str, Any]:
     # Only the native extension supplies this envelope. Model tool schemas do
     # not accept actor, run, source captures or execution observations.
     if host is not None:
-        exact(host, {"session_id", "tool_call_id"}, {"source"})
+        exact(host, {"session_id", "tool_call_id"}, {"source", "settlement"})
         identifier(host["session_id"], "native session_id")
         text(host["tool_call_id"], "native tool_call_id", 256)
     if isinstance(request, Mapping) and request.get("action") == "project_recover":
         result = recover_project(request)
         return {"schema": SCHEMA, "ok": True, "action": "project_recover", "result": result,
                 "limits": ["Legacy identity recovery only; not project execution or approval."]}
-    exact(request, {"action", "project_root"}, {"initialize", "native_authority", "target", "why", "system_setup", "terms", "snapshot", "status", "limit", "task_id", "title", "body", "priority", "parents", "idempotency_key", "initial_status", "transition", "reason", "summary", "comment", "session_id", "card_id", "receipt_path", "receipt_sha256", "lessons", "request_id", "objective", "draft_plan", "name", "description", "closeout_path", "closeout_sha256", "drawer_snapshot_path", "triggers", "steps", "verification", "stop_conditions", "children", "depth", "include_archived", "source_id", "goal", "criteria", "reopen_trigger", "change", "evidence", "binding"})
+    exact(request, {"action", "project_root"}, {"initialize", "native_authority", "target", "why", "system_setup", "terms", "snapshot", "status", "limit", "task_id", "title", "body", "priority", "parents", "idempotency_key", "initial_status", "transition", "reason", "summary", "comment", "session_id", "card_id", "receipt_path", "receipt_sha256", "lessons", "request_id", "objective", "draft_plan", "name", "description", "closeout_path", "closeout_sha256", "drawer_snapshot_path", "triggers", "steps", "verification", "stop_conditions", "children", "depth", "include_archived", "source_id", "goal", "criteria", "reopen_trigger", "change", "evidence", "binding", "next_action", "resume_handoff_sha256"})
     action = identifier(request["action"], "action")
     initialize = request.get("initialize", False)
     require(isinstance(initialize, bool), "initialize must be Boolean")
@@ -553,6 +554,7 @@ def execute(request: Mapping[str, Any], *, host=None) -> dict[str, Any]:
         require(workspace["state"] == "scaffolded", f"ICM workspace is incomplete: {workspace['missing']}")
     tenant = identity["board_id"]
     package_commit()
+    lifecycle_effect = None
     with locked_board(database, lock) as conn:
         if action == "project_admit":
             knowledge = build_knowledge(root)
@@ -702,7 +704,7 @@ def execute(request: Mapping[str, Any], *, host=None) -> dict[str, Any]:
             require(host is not None, "lifecycle effects require the actual native host envelope")
             task_id = identifier(request.get("task_id"), "task_id")
             show(conn, task_id, tenant)
-            project_lifecycle.dispatch(conn, kb, kbc, root, identity, request, host)
+            lifecycle_effect = project_lifecycle.dispatch(conn, kb, kbc, root, identity, request, host)
             result = show(conn, task_id, tenant)
         elif action == "move":
             task_id = identifier(request.get("task_id"), "task_id")
@@ -712,10 +714,10 @@ def execute(request: Mapping[str, Any], *, host=None) -> dict[str, Any]:
             reason = text(request.get("reason", ""), "reason", 2000, empty=True) or None
             summary = text(request.get("summary", ""), "summary", 4000, empty=True) or None
             lifecycle = project_lifecycle.view(conn, kb, root, identity, kb.get_task(conn, task_id))
-            if lifecycle is not None or transition in {"claim", "claim_review", "heartbeat"}:
+            if lifecycle is not None or transition in {"claim", "claim_review", "heartbeat", "handoff"}:
                 require(host is not None, "lifecycle effects require the actual native host envelope")
-                project_lifecycle.dispatch(conn, kb, kbc, root, identity,
-                                           {**request, "action": "lifecycle_move"}, host)
+                lifecycle_effect = project_lifecycle.dispatch(conn, kb, kbc, root, identity,
+                                                              {**request, "action": "lifecycle_move"}, host)
                 ok = True
             elif transition == "specify":
                 require(bool(reason), "specify requires a reason identifying the reviewed leaf scope and completion evidence")
@@ -757,6 +759,8 @@ def execute(request: Mapping[str, Any], *, host=None) -> dict[str, Any]:
                 lifecycle = {"status": "held", "reason": str(exc)}
             if lifecycle is not None:
                 result["lifecycle"] = lifecycle
+            if isinstance(lifecycle_effect, dict) and "original_transition" in lifecycle_effect:
+                result["original_transition"] = lifecycle_effect["original_transition"]
     return {"schema": SCHEMA, "ok": True, "action": action, "result": result, "limits": ["Host-local board only.", "No dispatcher or worker launch.", "Board state has no SSOT, evidence, proof, or submission authority."]}
 
 

@@ -19,6 +19,7 @@ const ADAPTER = requiredEnvironment('PI_PROJECT_KANBAN_ADAPTER');
 const ADAPTER_SHA256 = requiredEnvironment('PI_PROJECT_KANBAN_ADAPTER_SHA256');
 const MAX_OUTPUT = 1024 * 1024;
 const EXECUTION_TOOLS = new Set(['workflow_step', 'run_step', 'run_ledger', 'task_agent']);
+const PHASE_ENDS = new Set(['handoff', 'request_review', 'request_changes', 'complete']);
 const RARE_PROJECT_TOOLS = [
   'kanban_hierarchy', 'kanban_decompose', 'project_knowledge_rebuild',
   'project_closeout_prepare', 'project_skill_candidate_compile', 'project_memory_candidate_prepare',
@@ -28,7 +29,7 @@ const RARE_PROJECT_TOOLS = [
 
 type Reply = { schema: string; ok: boolean; action?: string; result?: unknown; limits?: string[]; error?: string };
 type TaskDefinition = { title: string; body: string | null; completion_contract: string | null; parents: string[] };
-type NativeHost = { session_id: string; tool_call_id: string; source?: Record<string, unknown> };
+type NativeHost = { session_id: string; tool_call_id: string; source?: Record<string, unknown>; settlement?: Record<string, unknown> };
 type WorkflowLifecycle = {
   schema: 'pi-workflow-lifecycle/v1'; baseline_sha256: string; native_run_id: number;
   phase: 'implementation' | 'review'; implementation_run_id: number | null;
@@ -258,6 +259,16 @@ export default function (pi: ExtensionAPI) {
     session: string; tool: string; project: { root: string; projectId: string; boardId: string };
     task: { taskId: string; cardId: string }; requestHash: string; binding?: WorkflowBinding;
   }>();
+  const settledExecutions = new Map<string, { binding: WorkflowBinding;
+    receipt?: { tool_call_id: string; binding_sha256: string; receipt_path: string; receipt_sha256: string } }>();
+  const pendingPhaseMoves = new Map<string, { session: string; project: { root: string; projectId: string; boardId: string };
+    card: string; generation: number; requestHash: string; resultHash: string; original: any }>();
+  const phaseBoundaries = new Map<string, { generation: number; original: any }>();
+  const seenLifecycleCalls = new Set<string>();
+  let lifecycleGeneration = 1;
+  let lifecycleBusy: string | undefined;
+  const phaseKey = (session: string, root: string, card: string) => canonical([session, root, card]);
+  const clearPhaseBoundaries = () => { lifecycleGeneration++; phaseBoundaries.clear(); };
   let activeProject: { root: string; projectId: string; boardId: string } | null = null;
   let activeTask: { taskId: string; cardId: string } | null = null;
   let boardAdmissionFailed = false;
@@ -351,6 +362,8 @@ export default function (pi: ExtensionAPI) {
       'Use kanban_lifecycle_bind to freeze the original captured owner goal, criteria and reopen trigger. ' +
       'A plan change names only affected criteria; it cannot replace the goal. Request review with current receipt evidence, ' +
       'then a separate native session must claim_review and check the outcome before complete. Predicate success alone is not acceptance. ' +
+      'For a clean same-card handoff, finish supervised work, then kanban_move handoff with summary, next_action and any retained criterion evidence. ' +
+      'Resume the existing card using claim or claim_review and its exact resume_handoff_sha256. Preserve original receipts; never replay effects to recover a missing reply. ' +
       'Current navigation: ' + JSON.stringify({
         project_id: activeProject.projectId,
         board_id: activeProject.boardId,
@@ -364,17 +377,24 @@ export default function (pi: ExtensionAPI) {
     project: () => activeProject,
     task: () => activeTask?.cardId ?? null,
     select: (id: string) => {
-      activeTask = { taskId: id, cardId: id };
+      activeTask = activeTask?.cardId === id ? activeTask : { taskId: id, cardId: id };
       saveSelection();
     },
     failed: () => boardAdmissionFailed,
     call: callAdapter,
+    phaseBoundary: (ctx: any) => !!activeProject && !!activeTask
+      && phaseBoundaries.has(phaseKey(ctx.sessionManager.getSessionId(), activeProject.root, activeTask.cardId)),
+    ownerResume: clearPhaseBoundaries,
   });
 
   let childController: AbortController | undefined;
   let childEpoch = 0;
   for (const event of ['input', 'session_start', 'session_tree', 'session_shutdown', 'model_select'] as const)
-    pi.on(event, async () => { childEpoch++; childController?.abort(); });
+    pi.on(event, async (value: any) => {
+      childEpoch++; childController?.abort();
+      if (event === 'input' && ['interactive', 'rpc'].includes(value?.source)) clearPhaseBoundaries();
+      else lifecycleGeneration++;
+    });
   pi.registerTool({
     name: 'task_agent', label: 'Run one managed child',
     description: 'One serial operational child on the CURRENT already source-authorized runnable hierarchy child card. Parent must first select, prepare and load required skills normally. No new approval/card selection, recursive children or root acceptance. Uses the same owned local model and parent guarded tools. Child context is in memory only; inspect retained parent journal/results after interruption, never auto-replay.',
@@ -418,6 +438,45 @@ export default function (pi: ExtensionAPI) {
   const projectRequest = (request: Record<string, unknown>) => {
     if (!activeProject) throw new Error('Admit a project with project_admit before using its board');
     return { ...request, project_root: activeProject.root };
+  };
+  const lifecycleSettlement = (ctx: any, project: NonNullable<typeof activeProject>,
+      task: NonNullable<typeof activeTask>, lifecycle: WorkflowLifecycle) => {
+    if (pendingExecutions.size || runningChild || childController)
+      throw new Error('Supervised work or its original result audit is still unsettled; retain this native claim');
+    const session = ctx.sessionManager.getSessionId(), calls = [], seen = new Set<string>();
+    for (const entry of ctx.sessionManager.getBranch()) {
+      const binding = entry.type === 'custom' && entry.customType === 'pi-workflow-binding/v1' ? entry.data : undefined;
+      if (!binding || binding.session_id !== session || binding.project_root !== project.root
+          || binding.card_id !== task.cardId || binding.lifecycle?.native_run_id !== lifecycle.native_run_id) continue;
+      const key = canonical([session, binding.tool_call_id]), settled = settledExecutions.get(key);
+      if (seen.has(key) || !settled || canonical(settled.binding) !== canonical(binding))
+        throw new Error('An original workflow admission has no settled host result in this process; inspect retained evidence without replay');
+      seen.add(key);
+      if (settled.receipt) calls.push({ ...settled.receipt });
+    }
+    return { schema: 'pi-lifecycle-settlement/v1', task_id: task.cardId, task_alias: task.taskId,
+      project_id: project.projectId, board_id: project.boardId, baseline_sha256: lifecycle.baseline_sha256,
+      native_run_id: lifecycle.native_run_id, phase: lifecycle.phase,
+      implementation_run_id: lifecycle.implementation_run_id, claim_lock: 'pi:' + session,
+      generation: lifecycleGeneration, calls: calls.sort((a, b) => a.tool_call_id.localeCompare(b.tool_call_id)) };
+  };
+  const checkedTransition = (value: any, params: any, host: NativeHost, lifecycle: WorkflowLifecycle) => {
+    const record = value?.original_transition;
+    const outcomes: Record<string, string> = { handoff: 'handed_off', request_review: 'review_requested',
+      request_changes: 'changes_requested', complete: 'completed' };
+    if (!record || record.schema !== 'pi-lifecycle-transition/v1'
+        || canonical(Object.keys(record).sort()) !== canonical(['schema', 'task_id', 'baseline_sha256', 'native_run_id',
+          'phase', 'actor_session_id', 'tool_call_id', 'outcome', 'native_event_id', 'ended_at',
+          'handoff_sha256', 'acceptance_granted'].sort())
+        || record.task_id !== params.task_id || record.baseline_sha256 !== lifecycle.baseline_sha256
+        || record.native_run_id !== lifecycle.native_run_id || record.phase !== lifecycle.phase
+        || record.actor_session_id !== host.session_id || record.tool_call_id !== host.tool_call_id
+        || record.outcome !== outcomes[params.transition] || record.acceptance_granted !== false
+        || !Number.isSafeInteger(record.native_event_id) || record.native_event_id < 1
+        || !Number.isSafeInteger(record.ended_at) || record.ended_at < 1
+        || (params.transition === 'handoff' ? !/^[a-f0-9]{64}$/.test(record.handoff_sha256 ?? '') : record.handoff_sha256 !== null))
+      throw new Error('Native phase result has no exact original run/event receipt; preserve its current history without replay');
+    return structuredClone(record);
   };
   const capturedLifecycleSource = (ctx: any, sourceId: string, taskId: string) => {
     const branch = ctx?.sessionManager?.getBranch?.(), session = ctx?.sessionManager?.getSessionId?.();
@@ -790,7 +849,7 @@ export default function (pi: ExtensionAPI) {
         const project = activeProject;
         const value = await callAdapter(projectRequest({ action: 'show', task_id: params.task_id }), signal);
         if (activeProject !== project || (value.result as any)?.task?.id !== params.task_id) throw new Error('Project or task identity changed during selection');
-        activeTask = { taskId: params.task_id, cardId: params.task_id };
+        activeTask = activeTask?.cardId === params.task_id ? activeTask : { taskId: params.task_id, cardId: params.task_id };
         saveSelection();
         return response(value);
       } catch (error) { return failure(error); }
@@ -865,24 +924,103 @@ export default function (pi: ExtensionAPI) {
   });
   pi.registerTool({
     name: 'kanban_move', label: 'Move Kanban work',
-    description: 'Apply a native task transition. A lifecycle-bound task requires claim, workflow_step evidence, request_review, then a separate session’s claim_review and complete. Heartbeat retains only this session’s existing claim. Evidence names actual receipt paths/hashes and their checked criteria; no actor/run override. Unbound completion is board state only, without SSOT authority.',
+    description: 'Apply a native task transition. A lifecycle-bound task requires claim, workflow_step evidence, request_review, then a separate session’s claim_review and complete. For clean continuation, handoff requires settled new verified work, summary and next_action; preserve the same card and original evidence. Resume with claim/claim_review and exact resume_handoff_sha256 from its current continuation. Heartbeat retains only this session’s claim. Evidence names actual receipts and checked criteria; no actor/run override. Unbound completion is board state only.',
     parameters: Type.Object({
       task_id: Type.String(),
-      transition: Type.Union(['specify', 'schedule', 'block', 'unblock', 'request_review', 'request_changes', 'reopen_review', 'complete', 'archive', 'claim', 'claim_review', 'heartbeat'].map(Type.Literal)),
+      transition: Type.Union(['specify', 'schedule', 'block', 'unblock', 'request_review', 'request_changes', 'reopen_review', 'complete', 'archive', 'claim', 'claim_review', 'heartbeat', 'handoff'].map(Type.Literal)),
       reason: Type.Optional(Type.String({ maxLength: 2000 })),
       summary: Type.Optional(Type.String({ maxLength: 4000 })),
+      next_action: Type.Optional(Type.String({ minLength: 1, maxLength: 2000 })),
+      resume_handoff_sha256: Type.Optional(Type.String({ pattern: '^[a-f0-9]{64}$' })),
       evidence: Type.Optional(Type.Array(Type.Object({ receipt_path: Type.String({ minLength: 1 }),
         receipt_sha256: Type.String({ pattern: '^[a-f0-9]{64}$' }),
         criteria: Type.Array(Type.String({ minLength: 1, maxLength: 128 }), { minItems: 1, maxItems: 20, uniqueItems: true }),
-      }, { additionalProperties: false }), { minItems: 1, maxItems: 20 })),
+      }, { additionalProperties: false }), { maxItems: 20 })),
     }, { additionalProperties: false }),
     async execute(_id, params, signal, _update, ctx) {
+      let returned: Reply | undefined, attempted = false, ownsBusy = false;
       try {
+        if (['host', 'settlement', 'session_id', 'actor_session_id', 'native_run_id', 'claim_lock'].some(key => key in params))
+          throw new Error('Native lifecycle identity and settlement are supplied only by the host');
         const host = ctx === undefined ? undefined : nativeHost(_id, ctx);
-        if (!host && ['claim', 'claim_review', 'heartbeat'].includes(params.transition))
+        if (!host && ['claim', 'claim_review', 'heartbeat', 'handoff'].includes(params.transition))
           throw new Error('Lifecycle transitions require the actual native session');
-        return response(await callAdapter(projectRequest({ ...params, action: 'move' }), signal, host));
-      } catch (error) { return failure(error); }
+        if (!host) return response(await callAdapter(projectRequest({ ...params, action: 'move' }), signal));
+        const project = activeProject, task = activeTask, generation = lifecycleGeneration, requestHash = valueHash(params);
+        if (!project || !task || task.cardId !== params.task_id)
+          throw new Error('Select the actual source-authorized card before a native lifecycle transition');
+        if (lifecycleBusy || pendingPhaseMoves.size) throw new Error('A native lifecycle transition is still settling');
+        const key = canonical([host.session_id, _id]);
+        if (seenLifecycleCalls.has(key)) throw new Error('This native lifecycle call was already attempted; inspect its original result without replay');
+        seenLifecycleCalls.add(key); lifecycleBusy = _id; ownsBusy = true;
+        const current = () => {
+          if (signal?.aborted || ctx.signal?.aborted || lifecycleGeneration !== generation
+              || nativeHost(_id, ctx).session_id !== host.session_id || activeProject !== project || activeTask !== task
+              || valueHash(params) !== requestHash)
+            throw new Error('Native input, selection or owner context changed during lifecycle admission');
+        };
+        current();
+        const shown = (await callAdapter({ action: 'show', project_root: project.root, task_id: task.cardId }, signal)).result as any;
+        current();
+        if (shown?.task?.id !== task.cardId || shown.task.tenant !== project.boardId)
+          throw new Error('Original lifecycle card identity changed');
+        if (shown.lifecycle == null && !['claim', 'claim_review', 'heartbeat', 'handoff'].includes(params.transition)) {
+          attempted = true;
+          return response(await callAdapter({ ...params, action: 'move', project_root: project.root }, signal, host));
+        }
+        if (shown.lifecycle?.status !== 'bound') throw new Error('Original lifecycle is unbound or held');
+        if (phaseBoundaries.has(phaseKey(host.session_id, project.root, task.cardId)))
+          throw new Error('This native phase already handed off. Preserve its result; a fresh owner turn or another authorized session must resume the existing card');
+        const grant = await intake.lifecycleGrant(ctx, task.cardId);
+        current(); await grant.verify();
+        const claim = ['claim', 'claim_review'].includes(params.transition), continuation = shown.lifecycle.continuation;
+        if (claim) {
+          if (continuation?.status === 'available') {
+            if (params.resume_handoff_sha256 !== continuation.handoff_sha256
+                || !/^[a-f0-9]{64}$/.test(continuation.handoff_sha256 ?? '')
+                || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(continuation.task_alias ?? ''))
+              throw new Error('Acknowledge this exact durable handoff before resuming the original card');
+          } else if ('resume_handoff_sha256' in params) throw new Error('No current available handoff matches this resume acknowledgement');
+        }
+        const lifecycle = claim ? undefined : workflowLifecycle(shown, host.session_id, undefined);
+        const settlement = PHASE_ENDS.has(params.transition) ? lifecycleSettlement(ctx, project, task, lifecycle!) : undefined;
+        if (params.transition === 'handoff' && !settlement?.calls.length)
+          throw new Error('A cooperative handoff requires new settled verified work; preserve a zero-progress claim without yielding again');
+        const latest = (await callAdapter({ action: 'show', project_root: project.root, task_id: task.cardId }, signal)).result as any;
+        current(); await grant.verify();
+        if (canonical(latest.lifecycle) !== canonical(shown.lifecycle)
+            || valueHash(taskDefinition(latest)) !== valueHash(taskDefinition(shown))
+            || canonical(['status', 'current_run_id', 'claim_lock', 'claim_expires'].map(key => latest.task?.[key]))
+              !== canonical(['status', 'current_run_id', 'claim_lock', 'claim_expires'].map(key => shown.task?.[key])))
+          throw new Error('Original native claim or continuation changed before its transition');
+        if (settlement && canonical(lifecycleSettlement(ctx, project, task, lifecycle!)) !== canonical(settlement))
+          throw new Error('Supervised settlement changed before native handoff');
+        attempted = true;
+        returned = await callAdapter({ ...params, action: 'move', project_root: project.root }, signal,
+          { ...host, ...(settlement ? { settlement } : {}) });
+        current(); await grant.verify();
+        if (PHASE_ENDS.has(params.transition)) {
+          const original = checkedTransition(returned.result, params, host, lifecycle!);
+          pendingPhaseMoves.set(_id, { session: host.session_id, project: { ...project }, card: task.cardId,
+            generation, requestHash, resultHash: valueHash(returned), original });
+        }
+        if (claim && continuation?.status === 'available') {
+          activeTask = { taskId: continuation.task_alias, cardId: task.cardId }; saveSelection();
+        }
+        return response(returned);
+      } catch (error) {
+        if (attempted) {
+          boardAdmissionFailed = true;
+          try { saveSelection(); } catch { /* Preserve original native reply even if the journal fails. */ }
+        }
+        if (returned) {
+          const raw = response(returned), reason = String(error instanceof Error ? error.message : error);
+          return { ...raw, isError: true, content: [...raw.content, { type: 'text' as const,
+            text: 'Native transition returned but its original phase audit is held: ' + reason + '. Inspect its retained result; do not replay.' }],
+            details: { ...returned, phase_audit: { status: 'held', reason } } };
+        }
+        return failure(attempted ? new Error(String(error) + '; native effect may have committed. Inspect original history; do not replay.') : error);
+      } finally { if (ownsBusy) lifecycleBusy = undefined; }
     },
   });
   pi.registerTool({
@@ -915,6 +1053,8 @@ export default function (pi: ExtensionAPI) {
       return;
     }
     if (!EXECUTION_TOOLS.has(event.toolName)) return;
+    if (lifecycleBusy || pendingPhaseMoves.size)
+      return { block: true, reason: 'A native lifecycle transition is still settling; no new supervised work may enter its phase.' };
     if (boardAdmissionFailed) return { block: true, reason: 'Kanban admission failed for this task. Preserve the failure and repair board admission before supervised execution.' };
     if (!activeProject || !activeTask) return { block: true, reason: 'Admit the project and select its existing Kanban card before supervised execution. Planning advice is optional.' };
     if (!capabilitiesObserved || !systemToolsQueried || !memoryQueried || !knowledgeQueried) {
@@ -944,7 +1084,8 @@ export default function (pi: ExtensionAPI) {
       const requestHash = valueHash(event.input);
       const current = () => {
         if (ctx.sessionManager.getSessionId() !== session || activeProject !== project || activeTask !== task
-            || ctx.signal?.aborted || valueHash(event.input) !== requestHash)
+            || ctx.signal?.aborted || valueHash(event.input) !== requestHash || lifecycleBusy || pendingPhaseMoves.size
+            || phaseBoundaries.has(phaseKey(session, project.root, task.cardId)))
           throw new Error('Native session, selection or submitted input changed during admission');
       };
       current();
@@ -992,6 +1133,29 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on('tool_result', async (event: any, ctx: any) => {
+    const phase = pendingPhaseMoves.get(event.toolCallId);
+    if (phase) {
+      try {
+        if (event.toolName !== 'kanban_move' || event.isError || event.details?.ok !== true
+            || phase.session !== ctx.sessionManager.getSessionId() || phase.generation !== lifecycleGeneration
+            || valueHash(event.input) !== phase.requestHash || valueHash(event.details) !== phase.resultHash
+            || pendingExecutions.size || runningChild || childController)
+          throw new Error('Original native phase invocation/result or host settlement changed');
+        pi.appendEntry('pi-lifecycle-phase-boundary/v1', { ...phase.original,
+          project_root: phase.project.root, project_id: phase.project.projectId,
+          board_id: phase.project.boardId, generation: phase.generation });
+        phaseBoundaries.set(phaseKey(phase.session, phase.project.root, phase.card),
+          { generation: phase.generation, original: phase.original });
+      } catch (error) {
+        boardAdmissionFailed = true;
+        try { saveSelection(); } catch { /* Original result is still returned for inspection. */ }
+        const reason = String(error instanceof Error ? error.message : error);
+        return { isError: true, content: [...(Array.isArray(event.content) ? event.content : []),
+          { type: 'text', text: 'Original native phase ended but settlement is held: ' + reason + '. Preserve the result and inspect history; do not replay.' }],
+          details: { ...event.details, phase_audit: { status: 'held', reason, original_transition: phase.original } },
+          ...(event.structuredContent === undefined ? {} : { structuredContent: event.structuredContent }) };
+      } finally { pendingPhaseMoves.delete(event.toolCallId); }
+    }
     if (preparing.has(event.parentToolCallId)) return;
     if (event.toolName === 'project_create' && event.isError) { clearAdmission(); return; }
     if (event.toolName === 'agent_capabilities' && !event.isError && event.details?.ok === true) {
@@ -1067,8 +1231,8 @@ export default function (pi: ExtensionAPI) {
     }
     if (!EXECUTION_TOOLS.has(event.toolName)) return;
     const pending = pendingExecutions.get(event.toolCallId);
-    pendingExecutions.delete(event.toolCallId);
     const outcome = event.isError || event.details?.ok === false ? 'failed' : 'returned successfully';
+    let settledReceipt: { tool_call_id: string; binding_sha256: string; receipt_path: string; receipt_sha256: string } | undefined;
     try {
       if (!pending || pending.tool !== event.toolName || pending.session !== ctx.sessionManager.getSessionId()
           || valueHash(event.input) !== pending.requestHash)
@@ -1100,6 +1264,8 @@ export default function (pi: ExtensionAPI) {
           undefined, { session_id: pending.session, tool_call_id: event.toolCallId });
           if (pending.session !== ctx.sessionManager.getSessionId() || valueHash(event.input) !== pending.requestHash)
             throw new Error('Native session or input changed while retaining the actual lifecycle observation');
+          settledReceipt = { tool_call_id: event.toolCallId, binding_sha256: valueHash(pending.binding),
+            receipt_path: host.receipt, receipt_sha256: receiptHash };
         }
       }
       // A selection change during execution must never redirect its audit to a new card.
@@ -1108,6 +1274,11 @@ export default function (pi: ExtensionAPI) {
       if (pending.session !== ctx.sessionManager.getSessionId()) throw new Error('Native session changed during the original project audit');
       if (outcome !== 'failed') await callAdapter({ action: 'knowledge_build', project_root: pending.project.root });
       if (pending.session !== ctx.sessionManager.getSessionId()) throw new Error('Native session changed during the original project knowledge refresh');
+      const host = event.details?.host;
+      if (pending.binding?.lifecycle && (settledReceipt || (outcome === 'failed' && host?.status === 'failed'
+          && canonical(host.binding) === canonical(pending.binding) && host.binding_sha256 === valueHash(pending.binding))))
+        settledExecutions.set(canonical([pending.session, event.toolCallId]), {
+          binding: structuredClone(pending.binding), ...(settledReceipt ? { receipt: settledReceipt } : {}) });
     } catch (error) {
       boardAdmissionFailed = true;
       const audit = { schema: 'pi-project-execution-audit/v1', status: 'held', tool_call_id: event.toolCallId,
@@ -1126,6 +1297,6 @@ export default function (pi: ExtensionAPI) {
           + '. Preserve and inspect the original result; do not replay the action.' }],
         details: { ...event.details, project_audit: audit },
         ...(event.structuredContent === undefined ? {} : { structuredContent: event.structuredContent }) };
-    }
+    } finally { pendingExecutions.delete(event.toolCallId); }
   });
 }
