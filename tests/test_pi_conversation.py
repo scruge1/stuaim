@@ -18,30 +18,35 @@ import { pathToFileURL } from 'node:url';
 const [file, which] = process.argv.slice(1);
 const {projectIntakeModelView}=await import(pathToFileURL(join(dirname(file), 'intake-model-view.mjs')).href);
 const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
-let decisions=0,onProjection,typed='',queued=false,editorError=false,crashAt;
+let decisions=0,onProjection,typed='',queued=false,editorError=false,crashAt,phaseHeld=false,ownerResumes=0;
 const Type=new Proxy({},{get:()=>()=>({})});
 const dependencies={typebox:{Type},'node:crypto':{createHash,randomUUID},
  './intake-model-view.mjs':{projectIntakeModelView},
  './read-loop-079.ts':{registerReadLoopGuard:()=>({warning:()=>''})},
  './dependency-receipts-138.ts':{checkedReceipt:()=>{},inspectReceipt:()=>({verified:false}),watchReceipt:()=>()=>{},blockedTaskIds:()=>new Set()},
  './retained-packet-138.ts':{workKey:x=>x.root+'\0'+x.task,nativeCompletionOrder:()=>new Map(),cancelledSelection:async()=>false,
-  buildRetainedPacket:async input=>{if(onProjection){const fn=onProjection;onProjection=undefined;await fn();}return {tasks:input.state.queue.map(x=>({id:x.task,source:x.source,status:'ready'})),pending:input.pending,anchors:[],excluded:[],coverage:{complete:true,truncated:false,missing:[]}};}},
+  buildRetainedPacket:async input=>{if(onProjection){const fn=onProjection;onProjection=undefined;await fn();}return {
+    tasks:input.state.queue.map(x=>({id:x.task,source:x.source,status:which==='lifecycle-review'?'review':'ready',
+      ...(which.startsWith('lifecycle-')?{project_root:x.root,parent:null,prerequisites:[]}: {})})),pending:input.pending,
+    anchors:which.startsWith('lifecycle-')?input.state.queue.filter(x=>input.authorized.has(x.root+'\0'+x.task)):[],
+    excluded:which.startsWith('lifecycle-')?input.excluded:[],coverage:{complete:true,truncated:false,missing:[]}};}},
  './decision-bridge-138.ts':{packetDigest:digest,decideRetainedWork:async packet=>{decisions++;return packet.pending.length?{decision:'route_pending'}:packet.tasks.length?{decision:'continue',selected:{task:packet.tasks[0].id,source:packet.tasks[0].source,action:'continue'}}:{decision:'queue_complete'};}}};
 const context=vm.createContext({Buffer,process,console,structuredClone,setTimeout,clearTimeout});
 const module=new vm.SourceTextModule(stripTypeScriptTypes(fs.readFileSync(file,'utf8')),{context});
 await module.link(name=>{const values=dependencies[name];assert.ok(values,'Unexpected dependency '+name);
  return new vm.SyntheticModule(Object.keys(values),function(){for(const [key,value]of Object.entries(values))this.setExport(key,value);},{context});});
 await module.evaluate();
-const hooks=new Map(),tools=new Map(),entries=[],calls=[];
+const hooks=new Map(),tools=new Map(),commands=new Map(),entries=[],calls=[];
 let project=null,selected=null,loseCreate=false;
-const pi={on(name,fn){if(!hooks.has(name))hooks.set(name,[]);hooks.get(name).push(fn);},registerTool(tool){tools.set(tool.name,tool);},registerCommand(){},
+const pi={on(name,fn){if(!hooks.has(name))hooks.set(name,[]);hooks.get(name).push(fn);},registerTool(tool){tools.set(tool.name,tool);},registerCommand(name,value){commands.set(name,value);},
  appendEntry(customType,data){entries.push({type:'custom',customType,data:structuredClone(data)});
   if(crashAt===customType){crashAt=undefined;throw Error('Controlled failure after native append');}}};
 const created=new Map();
 const call=async request=>{calls.push(request);if(request.action==='create'&&loseCreate){loseCreate=false;throw Error('Controlled failed reply');}
  if(request.action==='create'&&!created.has(request.idempotency_key))created.set(request.idempotency_key,String.fromCharCode(65+created.size));
  return{ok:true,result:request.action==='create'?{task:{id:created.get(request.idempotency_key),status:'ready'}}:{task:{id:request.task_id,status:'ready'},comments:[]}};};
-module.namespace.registerRequestIntake(pi,{project:()=>project,task:()=>selected,failed:()=>false,select:id=>selected=id,call});
+const intake=module.namespace.registerRequestIntake(pi,{project:()=>project,task:()=>selected,failed:()=>false,select:id=>selected=id,call,
+  phaseBoundary:()=>phaseHeld,ownerResume:()=>{phaseHeld=false;ownerResumes++;}});
 const ctx={cwd:'/owned-fixture',sessionManager:{getSessionId:()=> 'unit-only-session',getBranch:()=>entries},hasPendingMessages:()=>queued,
  ui:{setStatus(){},notify(){},getEditorText(){if(editorError)throw Error('Editor unavailable');return typed;}}};
 const fire=async(name,event={})=>{let value;for(const fn of hooks.get(name)??[])value=await fn(event,ctx)??value;return value;};
@@ -50,7 +55,43 @@ const state=async()=> (await tool('kanban_intake_status',{})).details.result;
 const capture=async text=>{await fire('input',{text,source:'interactive'});return entries.findLast(x=>x.customType==='pi-request-capture/v1').data.id;};
 const settle=()=>fire('agent_before_settle',{outcome:'completed',continue:false,context:{pendingMessages:[]}});
 await fire('session_start');
-if(which==='bounded-model-view'){
+if(which.startsWith('lifecycle-')){
+ project={root:'/owned-fixture',projectId:'p',boardId:'b'};
+ const original=await capture('Owner approves continuation on only this original card.');
+ await tool('kanban_intake_route',{source_id:original,parts:[{kind:'task',summary:'Original authorized task',execute:true}]});
+ const permit=await intake.lifecycleGrant(ctx,'A');permit.verify();
+ if(which==='lifecycle-valid'||which==='lifecycle-review'){
+   assert.equal(selected,'A');assert.equal(created.size,1);
+ }else if(which==='lifecycle-pause'){
+   const pause=await capture('Pause the original work.');
+   await tool('kanban_intake_route',{source_id:pause,parts:[{kind:'control',summary:'Owner pause'}],control:'pause'});
+   assert.throws(()=>permit.verify());await assert.rejects(intake.lifecycleGrant(ctx,'A'));
+   const resume=await capture('Resume the original authorized work.');
+   await tool('kanban_intake_route',{source_id:resume,parts:[{kind:'control',summary:'Owner resume'}],control:'resume'});
+   (await intake.lifecycleGrant(ctx,'A')).verify();assert.equal(created.size,1);
+ }else if(which==='lifecycle-cancel'){
+   const cancel=await capture('Cancel the original task.');
+   await tool('kanban_intake_route',{source_id:cancel,parts:[{kind:'control',summary:'Owner cancellation'}],cancel_task_ids:['A']});
+   await commands.get('work-resume').handler('',ctx);
+   await assert.rejects(intake.lifecycleGrant(ctx,'A'));assert.equal(created.size,1);
+ }else if(which==='lifecycle-pending'){
+   await capture('New input must be routed before a native claim.');
+   await assert.rejects(intake.lifecycleGrant(ctx,'A'));
+ }else if(which==='lifecycle-await'){
+   onProjection=()=>capture('New owner input across the lifecycle scope await.');
+   await assert.rejects(intake.lifecycleGrant(ctx,'A'));
+ }else if(which==='lifecycle-unresolved'){
+   entries.push({type:'custom',customType:'pi-managed-child-start/v1',data:{id:'unsettled-child',project:{...project},
+     card:'A',parent_card:'A',source:original,source_sha256:digest('original'),parent_session:'unit-only-session'}});
+   await assert.rejects(intake.lifecycleGrant(ctx,'A'));
+ }else if(which==='lifecycle-scope'){
+   selected='foreign-card';await assert.rejects(intake.lifecycleGrant(ctx,'foreign-card'));
+ }else if(which==='lifecycle-phase'){
+   phaseHeld=true;const before=decisions;assert.equal(await settle(),undefined);assert.equal(decisions,before);
+   await commands.get('work-resume').handler('',ctx);assert.equal(phaseHeld,false);assert.equal(ownerResumes,1);
+   assert.equal((await settle()).continue,true);assert.equal(created.size,1);
+ }else throw Error('Unknown lifecycle case');
+}else if(which==='bounded-model-view'){
  const original='🚀lambda-source-'.repeat(2500);
  const id=await capture(original);
  const first=await tool('kanban_intake_status',{source_id:id});
@@ -362,6 +403,11 @@ class ConversationModuleTests(unittest.TestCase):
 
     def test_new_pending_input_across_await_holds_stale_continuation(self):
         self.run_case("pending-race")
+
+    def test_native_lifecycle_reuses_owner_scope_and_phase_settlement_controls(self):
+        for case in ("valid", "review", "pause", "cancel", "pending", "await", "unresolved", "scope", "phase"):
+            with self.subTest(case=case):
+                self.run_case("lifecycle-" + case)
 
 
 if __name__ == "__main__":

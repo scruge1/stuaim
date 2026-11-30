@@ -1,5 +1,6 @@
 """Focused native-session boundary controls with explicit local transports."""
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -25,7 +26,10 @@ class PiLifecycleCoordinatorTests(unittest.TestCase):
             capture_output=True, text=True, timeout=45,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('"success":true', result.stdout)
+        receipt = json.loads(result.stdout.splitlines()[-1])
+        self.assertTrue(receipt["success"])
+        self.assertEqual(receipt["count"], 61)
+        self.assertEqual(len(receipt["checks"]), receipt["count"])
 
 
 if __name__ == "__main__":

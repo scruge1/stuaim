@@ -97,6 +97,33 @@ test('lifecycle navigation pages all current criteria without exposing original 
 test('lifecycle mutation replies remain bounded and retain held source history in host details',()=>{
  for(const action of ['lifecycle_bind','lifecycle_change','lifecycle_move','lifecycle_observe']){const raw=base(action);raw.result.task.body='PRIVATE SOURCE'.repeat(10000);raw.result.lifecycle={status:'held',reason:'Changed original definition '.repeat(10000)};const original=JSON.stringify(raw);freeze(raw);const out=project(raw);assert.ok(length(out)<=12288);assert.equal(out.result.lifecycle.status,'held');assert.equal(out.result.acknowledged,true);assert.ok(!JSON.stringify(out).includes('PRIVATE SOURCE'));assert.equal(JSON.stringify(raw),original);}
 });
+test('continuation navigation preserves exact handoff alias and original evidence without authority',()=>{
+ const raw=base('move');raw.result.lifecycle={status:'bound',baseline_sha256:'a'.repeat(64),criterion_revisions:{bytes:'b'.repeat(64)},
+   continuation:{schema:'pi-lifecycle-continuation/v1',status:'available',handoff_sha256:'c'.repeat(64),phase:'implementation',
+     from_run_id:3,implementation_run_id:null,resumed_run_id:null,actor_session_id:'first-native-session',task_alias:'original-alias',
+     next_action:'Inspect the second original criterion.',evidence:[{receipt_path:'/project/.pi-workflow/step-original/receipt.json',receipt_sha256:'d'.repeat(64),criteria:['bytes'],observation_id:8}]}};
+ raw.result.original_transition={schema:'pi-lifecycle-transition/v1',task_id:'t_root',baseline_sha256:'a'.repeat(64),native_run_id:3,
+   phase:'implementation',actor_session_id:'first-native-session',tool_call_id:'actual-call',outcome:'handed_off',native_event_id:9,ended_at:123,
+   handoff_sha256:'c'.repeat(64),acceptance_granted:false};
+ const before=JSON.stringify(raw);freeze(raw);const out=project(raw);assert.ok(length(out)<=12288);
+ assert.equal(out.result.lifecycle.continuation.handoff_sha256,'c'.repeat(64));assert.equal(out.result.lifecycle.continuation.task_alias,'original-alias');
+ assert.equal(out.result.lifecycle.continuation.evidence[0].receipt_path.text,raw.result.lifecycle.continuation.evidence[0].receipt_path);
+ assert.equal(out.result.original_transition.native_run_id,3);assert.equal(out.result.original_transition.acceptance_granted,false);
+ assert.equal(JSON.stringify(raw),before);
+});
+test('resumed successor view retains the separate original phase receipt',()=>{
+ const raw=base('move');raw.result.task.current_run_id=9;raw.result.task.status='running';
+ raw.result.original_transition={schema:'pi-lifecycle-transition/v1',task_id:'t_root',native_run_id:7,phase:'review',outcome:'handed_off',
+   actor_session_id:'old-reviewer',tool_call_id:'old-call',native_event_id:13,ended_at:123,handoff_sha256:'c'.repeat(64),acceptance_granted:false};
+ const out=project(raw);assert.equal(out.result.task.status,'running');assert.equal(out.result.original_transition.native_run_id,7);
+ assert.equal(out.result.original_transition.actor_session_id,'old-reviewer');assert.ok(length(out)<=12288);
+});
+test('malformed or oversized continuation remains bounded without rewriting host history',()=>{
+ const raw=base();raw.result.lifecycle={status:'bound',baseline_sha256:'a'.repeat(64),criterion_revisions:{bytes:'b'.repeat(64)},
+   continuation:{schema:'pi-lifecycle-continuation/v1',status:'available',handoff_sha256:'unverified'.repeat(10000),evidence:[]}};
+ const before=JSON.stringify(raw);freeze(raw);const out=project(raw);assert.equal(out.result.lifecycle.continuation.status,'held');
+ assert.ok(length(out)<=12288);assert.equal(JSON.stringify(raw),before);
+});
 test('task_field uses own top-level properties only without path or prototype traversal',()=>{
  const raw=base();raw.result.task.result={private:'retained'};
  for(const name of ['missing','result.private','__proto__','constructor','toString']){const out=project(raw,{task_field:name});assert.equal(out.result.field.not_found,true);}

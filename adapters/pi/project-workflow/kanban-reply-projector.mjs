@@ -41,6 +41,42 @@ function numericComments(comments) {
   return items.sort((a,b) => b.id - a.id);
 }
 function omittedKeys(value, kept) { return Object.keys(value ?? {}).filter(key => !kept.includes(key)); }
+function continuationPage(value, options) {
+  if (value == null) return null;
+  if (value.schema !== 'pi-lifecycle-continuation/v1' || !['available','resumed'].includes(value.status)
+      || !/^[a-f0-9]{64}$/.test(value.handoff_sha256 ?? '')
+      || !['implementation','review'].includes(value.phase)
+      || !Number.isSafeInteger(value.from_run_id) || value.from_run_id < 1
+      || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value.task_alias ?? '') || !Array.isArray(value.evidence))
+    return {status:'held',reason:'Continuation identity is malformed; inspect original host evidence'};
+  const offset=integer(options.items_offset), limit=Math.min(integer(options.items_limit,5),5);
+  return {schema:value.schema,status:value.status,handoff_sha256:value.handoff_sha256,
+    task_alias:value.task_alias,phase:value.phase,from_run_id:value.from_run_id,
+    implementation_run_id:Number.isSafeInteger(value.implementation_run_id)?value.implementation_run_id:null,
+    resumed_run_id:Number.isSafeInteger(value.resumed_run_id)?value.resumed_run_id:null,
+    actor_session_id:textPage(value.actor_session_id,0,258).text,next_action:textPage(value.next_action,0,1024),
+    evidence:value.evidence.slice(offset,offset+limit).map(item=>({receipt_path:textPage(item.receipt_path,0,768),
+      receipt_sha256:/^[a-f0-9]{64}$/.test(item.receipt_sha256 ?? '')?item.receipt_sha256:null,
+      criteria:Array.isArray(item.criteria)?item.criteria.slice(0,20).map(id=>textPage(id,0,130).text):[],
+      observation_id:Number.isSafeInteger(item.observation_id)?item.observation_id:null})),
+    evidence_offset:offset,evidence_total:value.evidence.length,
+    evidence_next_offset:offset+limit<value.evidence.length?offset+limit:null,
+    retrieval:'Resume this existing card with claim/claim_review and exact resume_handoff_sha256. Page native comments for original receipt bindings; never replay effects to recover a missing result.'};
+}
+function transitionPage(value) {
+  if (!value || value.schema !== 'pi-lifecycle-transition/v1' || value.acceptance_granted !== false)
+    return {status:'held',reason:'Original transition receipt is unavailable'};
+  return {schema:value.schema,task_id:textPage(value.task_id,0,130).text,
+    baseline_sha256:/^[a-f0-9]{64}$/.test(value.baseline_sha256 ?? '')?value.baseline_sha256:null,
+    native_run_id:Number.isSafeInteger(value.native_run_id)?value.native_run_id:null,
+    phase:['implementation','review'].includes(value.phase)?value.phase:null,
+    outcome:textPage(value.outcome,0,100).text,actor_session_id:textPage(value.actor_session_id,0,258).text,
+    tool_call_id:textPage(value.tool_call_id,0,258).text,
+    native_event_id:Number.isSafeInteger(value.native_event_id)?value.native_event_id:null,
+    ended_at:Number.isSafeInteger(value.ended_at)?value.ended_at:null,
+    handoff_sha256:/^[a-f0-9]{64}$/.test(value.handoff_sha256 ?? '')?value.handoff_sha256:null,
+    acceptance_granted:false,meaning:'This original native run ended; the current card may already have a different owner. No new claim or SSOT acceptance is granted.'};
+}
 function lifecyclePage(value, options) {
   if (!value || typeof value !== 'object') return {status:'held',reason:'Lifecycle view is unavailable'};
   if (value.status !== 'bound') return {status:'held',reason:textPage(value.reason,0,1024)};
@@ -59,6 +95,7 @@ function lifecyclePage(value, options) {
     phase:['implementation','review'].includes(value.phase) ? value.phase : null,
     implementation_run_id:Number.isSafeInteger(value.implementation_run_id) ? value.implementation_run_id : null,
     actor_session_id:value.actor_session_id == null ? null : textPage(value.actor_session_id,0,258).text,
+    continuation:continuationPage(value.continuation,options),
     criteria:entries.slice(offset,offset+limit).map(([id,revision]) => ({id,revision})),
     offset,total:entries.length,next_offset:offset+limit<entries.length ? offset+limit : null,
     retrieval:'Use kanban_show items_offset/items_limit for criterion revisions; page native comments for the original baseline and changes. This navigation is not acceptance.'};
@@ -90,7 +127,7 @@ export function projectKanbanReply(value, options = {}) {
       prerequisites: relationPage(r.parents,options.relation_offset),
       dependent_tasks: relationPage(r.children,options.relation_offset),
       relation_semantics: 'show parents are prerequisite tasks; show children are dependants, not decomposition containment.',
-      omitted_result_fields: omittedKeys(r,['task','parents','children','comments','lifecycle']),
+      omitted_result_fields: omittedKeys(r,['task','parents','children','comments','lifecycle','original_transition']),
       omitted_task_fields: omittedKeys(r.task,['id','title','status','priority','body']) };
     if(options.task_field !== undefined) {
       if(typeof options.task_field !== 'string' || options.task_field.length > 256) throw new Error('task_field must be a bounded top-level field name');
@@ -152,8 +189,9 @@ export function projectKanbanReply(value, options = {}) {
       comment_ref_semantics:'Latest observed numeric comment ID; concurrent writes mean it is not proof this action created that comment.',
       last_comment_ref:newest ? {id:newest.id,created_at:newest.created_at,author:textPage(newest.author,0,100).text} : null,
       history_included:false, retrieval:'Use kanban_show(task_id); acknowledgement does not accept the root outcome.',
-      omitted_result_fields:omittedKeys(r,['task','lifecycle']), omitted_task_fields:omittedKeys(r.task,['id','title','status','priority']) };
+      omitted_result_fields:omittedKeys(r,['task','lifecycle','original_transition']), omitted_task_fields:omittedKeys(r.task,['id','title','status','priority']) };
   }
   if (Object.hasOwn(r,'lifecycle')) out.result.lifecycle = lifecyclePage(r.lifecycle,options);
+  if (Object.hasOwn(r,'original_transition')) out.result.original_transition = transitionPage(r.original_transition);
   return finish();
 }
