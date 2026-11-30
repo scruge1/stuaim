@@ -27,6 +27,7 @@ from hermes_cli import kanban_db_graph as graph
 
 from project_identity import _project_id, initialize_identity, load_identity
 from project_closeout import compile_closeout
+import project_lifecycle
 from memory_claim_candidate import compile_candidate as compile_memory_claim_candidate
 from project_knowledge import build as build_knowledge
 from project_knowledge import query as query_knowledge
@@ -57,6 +58,9 @@ TRANSITIONS = {
     "reopen_review",
     "complete",
     "archive",
+    "claim",
+    "claim_review",
+    "heartbeat",
 }
 
 
@@ -144,6 +148,9 @@ def task_value(task: Any) -> dict[str, Any]:
         "completion_contract",
         "last_failure_error",
         "session_id",
+        "current_run_id",
+        "claim_lock",
+        "claim_expires",
     )
     return {field: getattr(task, field, None) for field in fields}
 
@@ -510,12 +517,18 @@ def recover_project(request: Mapping[str, Any]) -> dict[str, Any]:
             "limits": "Only missing provenance repaired. No board, selection, permission, worker or application change."}
 
 
-def execute(request: Mapping[str, Any]) -> dict[str, Any]:
+def execute(request: Mapping[str, Any], *, host=None) -> dict[str, Any]:
+    # Only the native extension supplies this envelope. Model tool schemas do
+    # not accept actor, run, source captures or execution observations.
+    if host is not None:
+        exact(host, {"session_id", "tool_call_id"}, {"source"})
+        identifier(host["session_id"], "native session_id")
+        text(host["tool_call_id"], "native tool_call_id", 256)
     if isinstance(request, Mapping) and request.get("action") == "project_recover":
         result = recover_project(request)
         return {"schema": SCHEMA, "ok": True, "action": "project_recover", "result": result,
                 "limits": ["Legacy identity recovery only; not project execution or approval."]}
-    exact(request, {"action", "project_root"}, {"initialize", "native_authority", "target", "why", "system_setup", "terms", "snapshot", "status", "limit", "task_id", "title", "body", "priority", "parents", "idempotency_key", "initial_status", "transition", "reason", "summary", "comment", "session_id", "card_id", "receipt_path", "receipt_sha256", "lessons", "request_id", "objective", "draft_plan", "name", "description", "closeout_path", "closeout_sha256", "drawer_snapshot_path", "triggers", "steps", "verification", "stop_conditions", "children", "depth", "include_archived"})
+    exact(request, {"action", "project_root"}, {"initialize", "native_authority", "target", "why", "system_setup", "terms", "snapshot", "status", "limit", "task_id", "title", "body", "priority", "parents", "idempotency_key", "initial_status", "transition", "reason", "summary", "comment", "session_id", "card_id", "receipt_path", "receipt_sha256", "lessons", "request_id", "objective", "draft_plan", "name", "description", "closeout_path", "closeout_sha256", "drawer_snapshot_path", "triggers", "steps", "verification", "stop_conditions", "children", "depth", "include_archived", "source_id", "goal", "criteria", "reopen_trigger", "change", "evidence", "binding"})
     action = identifier(request["action"], "action")
     initialize = request.get("initialize", False)
     require(isinstance(initialize, bool), "initialize must be Boolean")
@@ -638,7 +651,11 @@ def execute(request: Mapping[str, Any]) -> dict[str, Any]:
         elif action == "hierarchy":
             result = hierarchy(conn, identifier(request.get("task_id"), "task_id"), tenant, request.get("depth", 6))
         elif action == "decompose":
-            result = decompose(conn, identifier(request.get("task_id"), "task_id"), tenant, request.get("children"))
+            task_id = identifier(request.get("task_id"), "task_id")
+            show(conn, task_id, tenant)
+            require(project_lifecycle.view(conn, kb, root, identity, kb.get_task(conn, task_id)) is None,
+                    "decompose before freezing this card's lifecycle criteria")
+            result = decompose(conn, task_id, tenant, request.get("children"))
         elif action == "create":
             title = text(request.get("title"), "title", 200)
             body = text(request.get("body", ""), "body", 8000, empty=True)
@@ -653,6 +670,10 @@ def execute(request: Mapping[str, Any]) -> dict[str, Any]:
             if key is not None:
                 key = identifier(key, "idempotency_key")
             session_id = request.get("session_id")
+            if host is not None:
+                require(session_id is None or session_id == host["session_id"],
+                        "task session differs from the actual native host")
+                session_id = host["session_id"]
             if session_id is not None:
                 session_id = identifier(session_id, "session_id")
             task_id = kb.create_task(
@@ -660,6 +681,7 @@ def execute(request: Mapping[str, Any]) -> dict[str, Any]:
                 title=title,
                 body=body or None,
                 created_by=CREATOR,
+                assignee=CREATOR,
                 workspace_kind="scratch",
                 tenant=tenant,
                 priority=priority,
@@ -676,6 +698,12 @@ def execute(request: Mapping[str, Any]) -> dict[str, Any]:
             show(conn, task_id, tenant)
             kb.add_comment(conn, task_id, CREATOR, text(request.get("comment"), "comment", 8000))
             result = show(conn, task_id, tenant)
+        elif action in {"lifecycle_bind", "lifecycle_change", "lifecycle_move", "lifecycle_observe"}:
+            require(host is not None, "lifecycle effects require the actual native host envelope")
+            task_id = identifier(request.get("task_id"), "task_id")
+            show(conn, task_id, tenant)
+            project_lifecycle.dispatch(conn, kb, kbc, root, identity, request, host)
+            result = show(conn, task_id, tenant)
         elif action == "move":
             task_id = identifier(request.get("task_id"), "task_id")
             show(conn, task_id, tenant)
@@ -683,7 +711,13 @@ def execute(request: Mapping[str, Any]) -> dict[str, Any]:
             require(transition in TRANSITIONS, "unsupported transition")
             reason = text(request.get("reason", ""), "reason", 2000, empty=True) or None
             summary = text(request.get("summary", ""), "summary", 4000, empty=True) or None
-            if transition == "specify":
+            lifecycle = project_lifecycle.view(conn, kb, root, identity, kb.get_task(conn, task_id))
+            if lifecycle is not None or transition in {"claim", "claim_review", "heartbeat"}:
+                require(host is not None, "lifecycle effects require the actual native host envelope")
+                project_lifecycle.dispatch(conn, kb, kbc, root, identity,
+                                           {**request, "action": "lifecycle_move"}, host)
+                ok = True
+            elif transition == "specify":
                 require(bool(reason), "specify requires a reason identifying the reviewed leaf scope and completion evidence")
                 task = kb.get_task(conn, task_id)
                 require(task is not None and bool((task.body or "").strip()), "specify requires an existing nonempty task specification")
@@ -697,7 +731,7 @@ def execute(request: Mapping[str, Any]) -> dict[str, Any]:
             elif transition == "unblock":
                 ok = kb.unblock_task(conn, task_id)
             elif transition == "request_review":
-                ok = kb.request_review(conn, task_id, summary=summary, metadata={"ssot_authority": "none"}, reviewer=CREATOR, force=True)
+                ok = kb.request_review(conn, task_id, summary=summary, metadata={"ssot_authority": "none"}, reviewer=CREATOR, force=False)
                 ok = ok[0] if isinstance(ok, tuple) else ok
             elif transition == "request_changes":
                 ok, _ = kb.request_changes(conn, task_id, reason=reason or "Changes requested by Pi coordinator")
@@ -713,6 +747,16 @@ def execute(request: Mapping[str, Any]) -> dict[str, Any]:
             result = show(conn, task_id, tenant)
         else:
             raise AdapterError("unsupported action")
+        if isinstance(result, dict) and isinstance(result.get("task"), dict):
+            # Reading a changed contract must still expose the original card and
+            # history. Execution and transitions revalidate strictly and refuse.
+            try:
+                lifecycle = project_lifecycle.view(conn, kb, root, identity,
+                                                   kb.get_task(conn, result["task"]["id"]))
+            except ValueError as exc:
+                lifecycle = {"status": "held", "reason": str(exc)}
+            if lifecycle is not None:
+                result["lifecycle"] = lifecycle
     return {"schema": SCHEMA, "ok": True, "action": action, "result": result, "limits": ["Host-local board only.", "No dispatcher or worker launch.", "Board state has no SSOT, evidence, proof, or submission authority."]}
 
 
@@ -721,7 +765,13 @@ def main() -> int:
         raw = sys.stdin.buffer.read(65537)
         require(0 < len(raw) <= 65536, "request size is invalid")
         request = json.loads(raw)
-        print(json.dumps(execute(request), sort_keys=True, separators=(",", ":")))
+        require(sys.argv[1:] in ([], ["--native-project-request"]), "unsupported adapter arguments")
+        if sys.argv[1:]:
+            exact(request, {"request", "host"})
+            value = execute(request["request"], host=request["host"])
+        else:
+            value = execute(request)
+        print(json.dumps(value, sort_keys=True, separators=(",", ":")))
         return 0
     except Exception as exc:
         print(json.dumps({"schema": SCHEMA, "ok": False, "error": str(exc)}, sort_keys=True, separators=(",", ":")))

@@ -23,7 +23,7 @@ class PiKanbanProjectionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         receipt = json.loads(result.stdout.splitlines()[-1])
         self.assertEqual(receipt["failed"], 0)
-        self.assertEqual(receipt["passed"], 21)
+        self.assertEqual(receipt["passed"], 23)
         self.assertEqual(len(receipt["tests"]), receipt["passed"])
         self.assertIn("not backend transport/host details", receipt["scope"])
 

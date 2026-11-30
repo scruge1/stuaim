@@ -41,8 +41,8 @@ class PiProjectWorkflowTests(unittest.TestCase):
         # This tests coordinator behavior; it does not qualify a live Pi/Hermes host.
         script = r'''
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { createHash } from 'node:crypto';
 import { stripTypeScriptTypes } from 'node:module';
 import { EventEmitter } from 'node:events';
@@ -98,7 +98,7 @@ const type = new Proxy({}, {get:() => () => ({})});
 const { projectKanbanReply } = await import(process.env.PI_TEST_PROJECTOR);
 const dependencies = {
   typebox:{Type:type}, 'node:child_process':{spawn},
-  'node:crypto':{createHash}, 'node:fs':{readFileSync}, 'node:path':{join},
+  'node:crypto':{createHash}, 'node:fs':{readFileSync,realpathSync}, 'node:path':{basename,dirname,isAbsolute,join,relative},
   '../intake/request-intake-138.ts': {registerRequestIntake() { /* Separate native intake qualification. */ }},
   '../context/project-context.ts': {registerProjectContext() { /* Separate native context qualification. */ }},
   './kanban-reply-projector.mjs': {projectKanbanReply}

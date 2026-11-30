@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-const ACTIONS = new Set(['show','list','comment','move','create','decompose','hierarchy']);
+const ACTIONS = new Set(['show','list','comment','move','create','decompose','hierarchy',
+  'lifecycle_bind','lifecycle_change','lifecycle_move','lifecycle_observe']);
 const MAX = 12 * 1024;
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const bytes = value => Buffer.byteLength(JSON.stringify(value));
@@ -40,6 +41,28 @@ function numericComments(comments) {
   return items.sort((a,b) => b.id - a.id);
 }
 function omittedKeys(value, kept) { return Object.keys(value ?? {}).filter(key => !kept.includes(key)); }
+function lifecyclePage(value, options) {
+  if (!value || typeof value !== 'object') return {status:'held',reason:'Lifecycle view is unavailable'};
+  if (value.status !== 'bound') return {status:'held',reason:textPage(value.reason,0,1024)};
+  const revisions = value.criterion_revisions;
+  if (!revisions || typeof revisions !== 'object' || Array.isArray(revisions))
+    return {status:'held',reason:'Lifecycle revisions are unavailable'};
+  const entries = Object.entries(revisions), offset = integer(options.items_offset), limit = integer(options.items_limit,5);
+  if (limit < 1 || limit > 20) throw new Error('items_limit must be from 1 through 20');
+  if (offset > entries.length) throw new Error('Lifecycle offset exceeds returned criteria');
+  if (!/^[a-f0-9]{64}$/.test(value.baseline_sha256)
+      || entries.some(([id,revision]) => !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(id)
+        || typeof revision !== 'string' || !/^[a-f0-9]{64}$/.test(revision)))
+    return {status:'held',reason:'Lifecycle identities or revision hashes are malformed'};
+  return {status:'bound',baseline_sha256:value.baseline_sha256,
+    native_run_id:Number.isSafeInteger(value.native_run_id) ? value.native_run_id : null,
+    phase:['implementation','review'].includes(value.phase) ? value.phase : null,
+    implementation_run_id:Number.isSafeInteger(value.implementation_run_id) ? value.implementation_run_id : null,
+    actor_session_id:value.actor_session_id == null ? null : textPage(value.actor_session_id,0,258).text,
+    criteria:entries.slice(offset,offset+limit).map(([id,revision]) => ({id,revision})),
+    offset,total:entries.length,next_offset:offset+limit<entries.length ? offset+limit : null,
+    retrieval:'Use kanban_show items_offset/items_limit for criterion revisions; page native comments for the original baseline and changes. This navigation is not acceptance.'};
+}
 /** Pure model view only. The wrapper MUST keep details === original value. */
 export function projectKanbanReply(value, options = {}) {
   if (!value || !ACTIONS.has(value.action)) return value;
@@ -67,7 +90,7 @@ export function projectKanbanReply(value, options = {}) {
       prerequisites: relationPage(r.parents,options.relation_offset),
       dependent_tasks: relationPage(r.children,options.relation_offset),
       relation_semantics: 'show parents are prerequisite tasks; show children are dependants, not decomposition containment.',
-      omitted_result_fields: omittedKeys(r,['task','parents','children','comments']),
+      omitted_result_fields: omittedKeys(r,['task','parents','children','comments','lifecycle']),
       omitted_task_fields: omittedKeys(r.task,['id','title','status','priority','body']) };
     if(options.task_field !== undefined) {
       if(typeof options.task_field !== 'string' || options.task_field.length > 256) throw new Error('task_field must be a bounded top-level field name');
@@ -129,7 +152,8 @@ export function projectKanbanReply(value, options = {}) {
       comment_ref_semantics:'Latest observed numeric comment ID; concurrent writes mean it is not proof this action created that comment.',
       last_comment_ref:newest ? {id:newest.id,created_at:newest.created_at,author:textPage(newest.author,0,100).text} : null,
       history_included:false, retrieval:'Use kanban_show(task_id); acknowledgement does not accept the root outcome.',
-      omitted_result_fields:omittedKeys(r,['task']), omitted_task_fields:omittedKeys(r.task,['id','title','status','priority']) };
+      omitted_result_fields:omittedKeys(r,['task','lifecycle']), omitted_task_fields:omittedKeys(r.task,['id','title','status','priority']) };
   }
+  if (Object.hasOwn(r,'lifecycle')) out.result.lifecycle = lifecyclePage(r.lifecycle,options);
   return finish();
 }

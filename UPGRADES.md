@@ -5,6 +5,51 @@ and remaining adoption limits. Extend this file with later accepted changes.
 Keep private transcripts, machine locators, credentials, and generated run state
 out of the public repository. Git records the resulting commit after publication.
 
+## Freeze original criteria through native implementation and review — 2026-11-30
+
+Parent: `caf09f4f4569793b4123fd9ec4c60fddf13adb12`.
+
+The original-operation binding qualified individual supervised results, but a
+card could still be completed without proving coverage of its original criteria
+or separating implementation from review. This change adds an opt-in lifecycle
+to the existing Pi coordinator and Hermes board. It uses the current pinned
+native comment, claim, run and transition APIs; it adds no database schema,
+queue, dispatcher or independent acceptance engine.
+
+The actual native intake capture supplies the source identity for a frozen
+goal, full card definition and criterion list. A recorded plan change retains
+its evidence and changes only the named criterion revisions. Each lifecycle
+workflow operation binds the actual session, native run, phase and selected
+criterion revisions inside the existing supervisor's pinned contract and plan.
+The host records returned successful operations on their original card.
+
+Implementation handoff consumes those observations and reuses the existing
+core receipt verifier. Current criteria must be covered once. A reviewer must
+hold a separate native review claim, retain the implementation handoff, and
+supply distinct review receipts. The implementation evidence is rechecked
+before completion. Wrong owners, stale definitions or revisions, missing
+coverage, reused receipts and superseded runs cannot complete a bound card.
+Native transitions keep their exact-run guards; uncertainty preserves the
+original records and does not trigger another attempt.
+
+The connection guard is local to one pinned native API operation. It rechecks
+the admitted state inside the native write transaction and leaves native
+post-commit behaviour intact. This first lifecycle contract is restricted to
+the existing `local-only` Pi cards. It does not replace the native repository
+acceptance integration or patch installed Hermes modules.
+
+The recovered local source checkpoint was not an upstream Hermes release.
+Its database API bytes match public Hermes866, so no dependency upgrade is
+required for this slice. Private runtime paths, legacy grants, worker routing
+and service configuration remain outside the public package.
+
+Qualification covers the Python lifecycle and operation-binding controls,
+native extension admission/result controls, and a controlled actual Pi/Hermes
+journey on one card. The fixture uses synthetic provider responses and does
+not measure real-model compliance. Separate sessions establish native actor
+separation, not independent people or model families. Semantic criteria,
+useful task acceptance and installed-home adoption remain separate judgments.
+
 ## Keep supervised operations attached to their original task — 2026-11-30
 
 Parent: `90d16844d52aa51fef1504de144b21fc6b389ce6`.

@@ -2,8 +2,8 @@ import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { registerRequestIntake } from '../intake/request-intake-138.ts';
 import { registerProjectContext } from '../context/project-context.ts';
 import { projectKanbanReply } from './kanban-reply-projector.mjs';
@@ -23,14 +23,22 @@ const RARE_PROJECT_TOOLS = [
   'kanban_hierarchy', 'kanban_decompose', 'project_knowledge_rebuild',
   'project_closeout_prepare', 'project_skill_candidate_compile', 'project_memory_candidate_prepare',
   'kanban_list', 'kanban_show', 'kanban_create', 'kanban_comment',
+  'kanban_lifecycle_bind', 'kanban_plan_change',
 ] as const;
 
 type Reply = { schema: string; ok: boolean; action?: string; result?: unknown; limits?: string[]; error?: string };
 type TaskDefinition = { title: string; body: string | null; completion_contract: string | null; parents: string[] };
+type NativeHost = { session_id: string; tool_call_id: string; source?: Record<string, unknown> };
+type WorkflowLifecycle = {
+  schema: 'pi-workflow-lifecycle/v1'; baseline_sha256: string; native_run_id: number;
+  phase: 'implementation' | 'review'; implementation_run_id: number | null;
+  criterion_revisions: Record<string, string>;
+};
 type WorkflowBinding = {
   schema: 'pi-workflow-binding/v1'; session_id: string; tool_call_id: string; tool_name: 'workflow_step';
   project_root: string; project_id: string; board_id: string; task_id: string; card_id: string;
   task_definition: TaskDefinition; task_definition_sha256: string; request_sha256: string;
+  lifecycle?: WorkflowLifecycle;
 };
 function canonical(value: any): string {
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return JSON.stringify(value);
@@ -42,6 +50,50 @@ function canonical(value: any): string {
 }
 function valueHash(value: any): string {
   return createHash('sha256').update(canonical(value)).digest('hex');
+}
+function nativeHost(id: string, ctx: any, source?: Record<string, unknown>): NativeHost {
+  const session = ctx?.sessionManager?.getSessionId?.();
+  if (typeof session !== 'string' || !session || session.length > 128
+      || typeof id !== 'string' || !id || id.length > 256)
+    throw new Error('Actual native session and tool call identity are required');
+  return { session_id: session, tool_call_id: id, ...(source ? { source } : {}) };
+}
+function claimBudget(input: any): number {
+  const action = input.action_timeout_seconds === undefined ? 585 : input.action_timeout_seconds;
+  const check = input.check_timeout_seconds === undefined ? 45 : input.check_timeout_seconds;
+  if (![action, check].every(value => Number.isSafeInteger(value) && value >= 1 && value <= 86385))
+    throw new Error('Workflow action/check budgets must be whole seconds in 1..86385');
+  return (action + 15) + 2 * (check + 15) + 60 + 5;
+}
+function workflowLifecycle(shown: any, session: string, criteria: any, budget?: number): WorkflowLifecycle | undefined {
+  const selected = criteria === undefined ? [] : criteria;
+  if (!Array.isArray(selected) || selected.length > 20 || new Set(selected).size !== selected.length
+      || selected.some((id: any) => typeof id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(id)))
+    throw new Error('acceptance_criteria must contain unique criterion IDs');
+  if (shown?.lifecycle === undefined || shown?.lifecycle === null) {
+    if (criteria !== undefined) throw new Error('Bind the task lifecycle before naming acceptance criteria');
+    return;
+  }
+  const live = shown.lifecycle, task = shown.task, revisions = live.criterion_revisions;
+  if (live.status !== 'bound' || !/^[a-f0-9]{64}$/.test(live.baseline_sha256 ?? '')
+      || !Number.isSafeInteger(live.native_run_id) || live.native_run_id < 1
+      || !['implementation', 'review'].includes(live.phase)
+      || (live.phase === 'implementation' ? live.implementation_run_id !== null
+        : !Number.isSafeInteger(live.implementation_run_id) || live.implementation_run_id < 1
+          || live.implementation_run_id === live.native_run_id)
+      || live.actor_session_id !== session || task?.status !== 'running'
+      || task.current_run_id !== live.native_run_id || task.claim_lock !== 'pi:' + session
+      || !Number.isFinite(task.claim_expires) || task.claim_expires <= Date.now() / 1000
+      || !revisions || typeof revisions !== 'object' || Array.isArray(revisions)
+      || Object.entries(revisions).some(([id, revision]) => !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(id)
+        || typeof revision !== 'string' || !/^[a-f0-9]{64}$/.test(revision))
+      || selected.some((id: string) => !Object.prototype.hasOwnProperty.call(revisions, id)))
+    throw new Error('The lifecycle baseline or this session’s current native claim is held, expired or changed');
+  if (budget !== undefined && task.claim_expires - Date.now() / 1000 < budget)
+    throw new Error('The declared workflow budgets exceed the remaining native claim. Heartbeat this claim and choose an operation that fits its window before execution');
+  return { schema: 'pi-workflow-lifecycle/v1', baseline_sha256: live.baseline_sha256,
+    native_run_id: live.native_run_id, phase: live.phase, implementation_run_id: live.implementation_run_id,
+    criterion_revisions: Object.fromEntries([...selected].sort().map(id => [id, revisions[id]])) };
 }
 function taskDefinition(shown: any): TaskDefinition {
   const task = shown?.task;
@@ -69,13 +121,14 @@ const viewSchema = Type.Object({
   expected_reply_sha256: Type.Optional(Type.String({ pattern: '^[a-f0-9]{64}$' })),
 }, { additionalProperties: false });
 
-function callAdapter(request: Record<string, unknown>, signal?: AbortSignal): Promise<Reply> {
+function callAdapter(request: Record<string, unknown>, signal?: AbortSignal, host?: NativeHost): Promise<Reply> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(new Error('cancelled before native project operation')); return; }
     let adapterDigest: string;
     try { adapterDigest = createHash('sha256').update(readFileSync(ADAPTER)).digest('hex'); }
     catch { reject(new Error('kanban adapter is unavailable')); return; }
     if (adapterDigest !== ADAPTER_SHA256) { reject(new Error('kanban adapter byte drift')); return; }
-    const child = spawn(PYTHON, ['-B', ADAPTER], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(PYTHON, ['-B', ADAPTER, ...(host ? ['--native-project-request'] : [])], { stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = Buffer.alloc(0);
     let stderr = Buffer.alloc(0);
     let settled = false;
@@ -106,7 +159,7 @@ function callAdapter(request: Record<string, unknown>, signal?: AbortSignal): Pr
       finish(undefined, value);
     });
     child.stdin.on('error', (error) => { child.kill('SIGKILL'); finish(error); });
-    child.stdin.end(JSON.stringify(request));
+    child.stdin.end(JSON.stringify(host ? { request, host } : request));
   });
 }
 
@@ -293,6 +346,11 @@ export default function (pi: ExtensionAPI) {
       'Kanban selection persists across turns. Reuse the admitted project and current card; ' +
       'select a new card with kanban_select and never treat selection as permission or completion. ' +
       'Inspect current project sources and independent verifier receipts before changing files. ' +
+      'For a lifecycle-bound card, claim its implementation or review run through kanban_move before workflow_step; ' +
+      'use acceptance_criteria only for the criteria actually checked by that step (omit or use [] for intermediate work). ' +
+      'Use kanban_lifecycle_bind to freeze the original captured owner goal, criteria and reopen trigger. ' +
+      'A plan change names only affected criteria; it cannot replace the goal. Request review with current receipt evidence, ' +
+      'then a separate native session must claim_review and check the outcome before complete. Predicate success alone is not acceptance. ' +
       'Current navigation: ' + JSON.stringify({
         project_id: activeProject.projectId,
         board_id: activeProject.boardId,
@@ -360,6 +418,30 @@ export default function (pi: ExtensionAPI) {
   const projectRequest = (request: Record<string, unknown>) => {
     if (!activeProject) throw new Error('Admit a project with project_admit before using its board');
     return { ...request, project_root: activeProject.root };
+  };
+  const capturedLifecycleSource = (ctx: any, sourceId: string, taskId: string) => {
+    const branch = ctx?.sessionManager?.getBranch?.(), session = ctx?.sessionManager?.getSessionId?.();
+    if (!activeProject || !Array.isArray(branch)) throw new Error('Admit the original source project first');
+    const matches = branch.filter((entry: any) => entry.type === 'custom'
+      && entry.customType === 'pi-request-capture/v1' && entry.data?.id === sourceId);
+    if (matches.length !== 1) throw new Error('Exactly one actual native owner capture is required');
+    const entry = matches[0], source = entry.data;
+    if (typeof entry.id !== 'string' || !entry.id || source.session !== session
+        || !['interactive', 'rpc'].includes(source.source) || typeof source.text !== 'string' || !source.text.trim()
+        || source.sha256 !== createHash('sha256').update(JSON.stringify(source.text)).digest('hex')
+        || canonical(source.project) !== canonical(activeProject)
+        || !Number.isSafeInteger(source.at) || source.at < 0 || !Number.isSafeInteger(source.images) || source.images < 0)
+      throw new Error('Lifecycle binding requires the current session’s original captured owner source and project');
+    const route = [...branch].reverse().find((item: any) => item.type === 'custom'
+      && item.customType === 'pi-request-routed/v1' && item.data?.id === sourceId)?.data;
+    const index = route?.bound?.findIndex((item: any) => item.kind === 'task' && item.task_id === taskId);
+    if (!Number.isInteger(index) || index < 0 || route.bound.filter((item: any) => item.task_id === taskId).length !== 1
+        || !route.work?.some((item: any) => item.root === activeProject!.root && item.task === taskId && item.source === sourceId)
+        || route.cancel_task_ids?.includes(taskId))
+      throw new Error('The captured owner source did not create and authorize this original card');
+    return { id: source.id, session: source.session, text: source.text, source: source.source,
+      sha256: source.sha256, project: structuredClone(source.project), entry_id: entry.id,
+      at: source.at, images: source.images };
   };
 
   const selectAdmission = (value: Reply) => {
@@ -726,18 +808,82 @@ export default function (pi: ExtensionAPI) {
       idempotency_key: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
       initial_status: Type.Optional(Type.Union([Type.Literal('triage'), Type.Literal('ready')])),
     }, { additionalProperties: false }),
-    async execute(_id, params, signal) { try { return response(await callAdapter(projectRequest({ action: 'create', ...params }), signal)); } catch (error) { return failure(error); } },
+    async execute(_id, params, signal, _update, ctx) {
+      try {
+        if ('session_id' in params || 'actor_session_id' in params || 'host' in params)
+          throw new Error('Creation session identity is supplied by the native host');
+        const host = ctx === undefined ? undefined : nativeHost(_id, ctx);
+        return response(await callAdapter(projectRequest({ ...params, action: 'create',
+          ...(host ? { session_id: host.session_id } : {}) }), signal, host));
+      } catch (error) { return failure(error); }
+    },
+  });
+  pi.registerTool({
+    name: 'kanban_lifecycle_bind', label: 'Bind original task acceptance',
+    exposure: nativeExposure ? 'deferred' : 'direct',
+    description: 'Freeze the original captured owner goal, observable criteria and reopen trigger on its existing card. Use its actual kanban_intake source_id; do not invent a source or replace an existing goal. Native binding is structural, not semantic acceptance.',
+    parameters: Type.Object({ task_id: Type.String({ minLength: 1, maxLength: 128 }),
+      source_id: Type.String({ minLength: 1, maxLength: 128 }), goal: Type.String({ minLength: 1, maxLength: 1000 }),
+      criteria: Type.Array(Type.Object({ id: Type.String({ minLength: 1, maxLength: 128 }),
+        requirement: Type.String({ minLength: 1, maxLength: 500 }) }, { additionalProperties: false }), { minItems: 1, maxItems: 20 }),
+      reopen_trigger: Type.String({ minLength: 1, maxLength: 1000 }) }, { additionalProperties: false }),
+    async execute(id, params, signal, _update, ctx) {
+      try {
+        const project = activeProject, task = activeTask;
+        if (!project || task?.cardId !== params.task_id) throw new Error('Select the original card before binding its criteria');
+        const requestHash = valueHash(params);
+        const source = capturedLifecycleSource(ctx, params.source_id, params.task_id), host = nativeHost(id, ctx, source);
+        const shown = (await callAdapter({ action: 'show', project_root: project.root, task_id: params.task_id }, signal)).result as any;
+        if (valueHash(params) !== requestHash || activeProject !== project || activeTask !== task || nativeHost(id, ctx).session_id !== host.session_id
+            || canonical(capturedLifecycleSource(ctx, params.source_id, params.task_id)) !== canonical(source)
+            || shown?.task?.id !== params.task_id || shown.task.tenant !== project.boardId
+            || shown.task.session_id !== host.session_id
+            || typeof shown.task.body !== 'string'
+            || !shown.task.body.startsWith(`Pi request ${source.session}/${source.id}/`)
+            || !shown.task.body.split('\n').slice(0, 2).includes('Source SHA256: ' + source.sha256))
+          throw new Error('The original native source/card binding changed before lifecycle admission');
+        return response(await callAdapter({ ...params, action: 'lifecycle_bind', project_root: project.root }, signal, host));
+      } catch (error) { return failure(error); }
+    },
+  });
+  pi.registerTool({
+    name: 'kanban_plan_change', label: 'Refine affected acceptance work',
+    exposure: nativeExposure ? 'deferred' : 'direct',
+    description: 'Record new project evidence and the affected steps/criteria under the frozen baseline. This invalidates only named criterion evidence; it cannot weaken or replace the original goal.',
+    parameters: Type.Object({ task_id: Type.String({ minLength: 1, maxLength: 128 }),
+      change: Type.Object({ baseline_sha256: Type.String({ pattern: '^[a-f0-9]{64}$' }),
+        revision_id: Type.String({ minLength: 1, maxLength: 128 }), evidence_path: Type.String({ minLength: 1 }),
+        evidence_sha256: Type.String({ pattern: '^[a-f0-9]{64}$' }),
+        affected_steps: Type.Array(Type.String({ minLength: 1, maxLength: 128 }), { minItems: 1, maxItems: 30, uniqueItems: true }),
+        affected_criteria: Type.Array(Type.String({ minLength: 1, maxLength: 128 }), { maxItems: 20, uniqueItems: true }),
+        changed_assumption: Type.String({ minLength: 1, maxLength: 2000 }), next_action: Type.String({ minLength: 1, maxLength: 2000 }),
+      }, { additionalProperties: false }) }, { additionalProperties: false }),
+    async execute(id, params, signal, _update, ctx) {
+      try { return response(await callAdapter(projectRequest({ ...params, action: 'lifecycle_change' }), signal, nativeHost(id, ctx))); }
+      catch (error) { return failure(error); }
+    },
   });
   pi.registerTool({
     name: 'kanban_move', label: 'Move Kanban work',
-    description: 'Apply one valid Hermes state transition to a Pi Kanban card. Completion is workflow state only and has no SSOT authority.',
+    description: 'Apply a native task transition. A lifecycle-bound task requires claim, workflow_step evidence, request_review, then a separate session’s claim_review and complete. Heartbeat retains only this session’s existing claim. Evidence names actual receipt paths/hashes and their checked criteria; no actor/run override. Unbound completion is board state only, without SSOT authority.',
     parameters: Type.Object({
       task_id: Type.String(),
-      transition: Type.Union(['specify', 'schedule', 'block', 'unblock', 'request_review', 'request_changes', 'reopen_review', 'complete', 'archive'].map(Type.Literal)),
+      transition: Type.Union(['specify', 'schedule', 'block', 'unblock', 'request_review', 'request_changes', 'reopen_review', 'complete', 'archive', 'claim', 'claim_review', 'heartbeat'].map(Type.Literal)),
       reason: Type.Optional(Type.String({ maxLength: 2000 })),
       summary: Type.Optional(Type.String({ maxLength: 4000 })),
+      evidence: Type.Optional(Type.Array(Type.Object({ receipt_path: Type.String({ minLength: 1 }),
+        receipt_sha256: Type.String({ pattern: '^[a-f0-9]{64}$' }),
+        criteria: Type.Array(Type.String({ minLength: 1, maxLength: 128 }), { minItems: 1, maxItems: 20, uniqueItems: true }),
+      }, { additionalProperties: false }), { minItems: 1, maxItems: 20 })),
     }, { additionalProperties: false }),
-    async execute(_id, params, signal) { try { return response(await callAdapter(projectRequest({ action: 'move', ...params }), signal)); } catch (error) { return failure(error); } },
+    async execute(_id, params, signal, _update, ctx) {
+      try {
+        const host = ctx === undefined ? undefined : nativeHost(_id, ctx);
+        if (!host && ['claim', 'claim_review', 'heartbeat'].includes(params.transition))
+          throw new Error('Lifecycle transitions require the actual native session');
+        return response(await callAdapter(projectRequest({ ...params, action: 'move' }), signal, host));
+      } catch (error) { return failure(error); }
+    },
   });
   pi.registerTool({
     name: 'kanban_comment', label: 'Comment on Kanban work',
@@ -810,6 +956,10 @@ export default function (pi: ExtensionAPI) {
         return { block: true, reason: 'Selected card is not runnable. Select an authorized ready task.' };
       }
       const definition = taskDefinition(shown), definitionHash = valueHash(definition);
+      const budget = event.toolName === 'workflow_step' ? claimBudget(event.input) : undefined;
+      const lifecycle = workflowLifecycle(shown, session, event.input.acceptance_criteria, budget);
+      if (lifecycle && event.toolName !== 'workflow_step')
+        throw new Error('This lifecycle-bound card requires workflow_step with its original native run binding');
       for (const parent of definition.parents) {
         const prerequisite = (await callAdapter({ action: 'show', project_root: project.root, task_id: parent })).result as any;
         current();
@@ -823,14 +973,16 @@ export default function (pi: ExtensionAPI) {
       current();
       if (latest?.task?.id !== task.cardId || latest.task.tenant !== project.boardId
           || !['ready', 'running'].includes(latest.task.status)
-          || valueHash(taskDefinition(latest)) !== definitionHash)
+          || valueHash(taskDefinition(latest)) !== definitionHash
+          || canonical(workflowLifecycle(latest, session, event.input.acceptance_criteria, budget) ?? null) !== canonical(lifecycle ?? null))
         throw new Error('The original task definition changed during admission');
       let binding: WorkflowBinding | undefined;
       if (event.toolName === 'workflow_step') {
         binding = { schema: 'pi-workflow-binding/v1', session_id: session, tool_call_id: id,
           tool_name: 'workflow_step', project_root: project.root, project_id: project.projectId,
           board_id: project.boardId, task_id: task.taskId, card_id: task.cardId,
-          task_definition: definition, task_definition_sha256: definitionHash, request_sha256: requestHash };
+          task_definition: definition, task_definition_sha256: definitionHash, request_sha256: requestHash,
+          ...(lifecycle ? { lifecycle } : {}) };
         // The host adapter reads this native journal entry, never model-supplied labels.
         pi.appendEntry('pi-workflow-binding/v1', binding);
       }
@@ -931,8 +1083,24 @@ export default function (pi: ExtensionAPI) {
           task_id: pending.task.cardId })).result as any;
         if (pending.session !== ctx.sessionManager.getSessionId()
             || shown?.task?.id !== pending.task.cardId || shown.task.tenant !== pending.project.boardId
-            || valueHash(taskDefinition(shown)) !== pending.binding.task_definition_sha256)
+            || valueHash(taskDefinition(shown)) !== pending.binding.task_definition_sha256
+            || canonical(workflowLifecycle(shown, pending.session, event.input.acceptance_criteria) ?? null)
+              !== canonical(pending.binding.lifecycle ?? null))
           throw new Error('The original task definition changed before result attribution');
+        if (pending.binding.lifecycle) {
+          if (typeof host.receipt !== 'string' || !isAbsolute(host.receipt))
+            throw new Error('The successful workflow has no original project receipt path');
+          const receipt = realpathSync(host.receipt), within = relative(realpathSync(pending.project.root), receipt);
+          if (!within || within === '..' || within.startsWith('..' + (process.platform === 'win32' ? '\\' : '/'))
+              || isAbsolute(within) || basename(receipt) !== 'receipt.json' || basename(dirname(dirname(receipt))) !== '.pi-workflow')
+            throw new Error('The successful workflow receipt is outside its original project workflow');
+          const receiptHash = createHash('sha256').update(readFileSync(host.receipt)).digest('hex');
+          await callAdapter({ action: 'lifecycle_observe', project_root: pending.project.root,
+            task_id: pending.task.cardId, binding: pending.binding, receipt_path: host.receipt, receipt_sha256: receiptHash },
+          undefined, { session_id: pending.session, tool_call_id: event.toolCallId });
+          if (pending.session !== ctx.sessionManager.getSessionId() || valueHash(event.input) !== pending.requestHash)
+            throw new Error('Native session or input changed while retaining the actual lifecycle observation');
+        }
       }
       // A selection change during execution must never redirect its audit to a new card.
       await callAdapter({ action: 'comment', project_root: pending.project.root, task_id: pending.task.cardId,

@@ -138,6 +138,60 @@ hash update; changing public source does not activate this correction.
 13. Compile a project-local skill candidate only from a verified closeout. Shared
    installation remains a separate review and promotion action.
 
+## Original criteria, plan changes and review
+
+For a task that needs recorded criterion coverage and a separate review, use
+the lifecycle tools on its existing intake card. The card must retain its
+actual captured owner text source and the existing `local-only` completion
+contract. Captures with image attachments are held because the current capture
+retains their count without pinning their content. Discovery, ordinary unbound cards and historical receipts keep
+their existing meaning.
+
+1. Bring the original card to `ready` through its existing specification and
+   dependency flow, then select it and call `kanban_lifecycle_bind` with its
+   `source_id`, goal, criterion IDs and requirements, and a concrete reopen
+   trigger. The host resolves the actual native capture and preserves the full
+   current card definition. The goal and criteria are then frozen.
+2. Use `kanban_move` with `transition: "claim"`. This acquires the existing
+   native claim for the actual Pi session. Renew it with `"heartbeat"` when
+   needed. The declared operation budget must fit inside the remaining claim
+   window before work starts. An existing foreign or expired claim is held for inspection; it is
+   never silently cleared or replaced.
+3. Run `workflow_step` with `acceptance_criteria` naming the criteria the
+   supplied check covers. The host binds the current native run and criterion
+   revisions. Omit that list for an intermediate operation that claims no
+   criterion coverage. The actual returned operation is recorded on this card.
+4. If new evidence changes the plan, use `kanban_plan_change`. Supply the
+   baseline hash, a new revision ID, the evidence file and its hash, affected
+   steps and criteria, changed assumption and next action. Old evidence for
+   those criteria becomes stale; unaffected criteria retain their revisions.
+   A plan amendment cannot replace the original goal or acceptance criteria.
+5. Request review through `kanban_move` with `transition: "request_review"`
+   with a summary of the checks and an evidence list. Each entry names `receipt_path`, `receipt_sha256` and
+   `criteria`. The receipts must come from actual observed operations in this
+   implementation run and cover every current criterion exactly once.
+6. A different Pi session selects the same card and uses `"claim_review"`.
+   It can return a concrete reason through `"request_changes"`, preserving
+   the original card and native history. To approve, it executes its review
+   through `workflow_step`, then supplies a review summary and distinct current
+   review receipts to `"complete"`. The original implementation receipts are
+   verified again.
+
+The core receipt checks retain the original process, predicate, control and
+output evidence. A predicate pass alone does not prove that the criteria are
+complete or the result meets the owner's intent. The separate review session
+must make that assessment. Session separation does not establish independent
+people or model families, and local board completion grants no SSOT or
+external-action authority.
+
+Changed task definitions and source evidence, expired or superseded runs,
+missing criteria and attempted self-review refuse the transition. Inspect the
+original card and retained result before correcting a failure. A timeout or
+post-commit error can leave a native effect already committed; do not repeat
+the operation to find out. This path adds no worker dispatcher or background
+claim cleanup. Automatic reopening, legacy-source reconciliation and
+repository-backed completion contracts require their own reviewed integration.
+
 `tool_knowledge.py` builds a hash-bound SQLite FTS catalog from maintained JSONL
 capability registries. `system-tool-knowledge.ts` exposes read-only query and
 status tools. Configure `PI_SYSTEM_TOOL_HELPER`, `PI_SYSTEM_TOOL_DATABASE`, and
@@ -226,8 +280,9 @@ For `workflow_step` in an admitted project, the coordinator records a
 `pi-workflow-binding/v1` entry in the existing native session branch. It binds
 the actual tool call and session to the selected project, board, logical task
 and card, the submitted input hash, and the card's current title, full body,
-completion contract and prerequisites. The public board does not have the
-private criterion-revision contract; no extra criteria are inferred here.
+completion contract and prerequisites. For an opt-in lifecycle card, the same
+binding also pins its native run, phase and declared criterion revisions.
+Unbound cards gain no inferred criteria or review authority.
 
 The host extension consumes that exact entry before launching the existing
 Python supervisor. It rejects missing/duplicate bindings and changed input,

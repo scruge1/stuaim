@@ -102,6 +102,26 @@ for (mode of ['missing', 'wrong', 'hash']) {
   assert.match(result.details.host.binding_error, /never replay/); checks++;
 }
 mode = 'success';
+const lifecycleInput = { ...params, acceptance_criteria: ['bytes'] };
+const lifecycleBinding = { ...clone(binding), request_sha256: hash(lifecycleInput), lifecycle: {
+  schema: 'pi-workflow-lifecycle/v1', baseline_sha256: 'b'.repeat(64), native_run_id: 7,
+  phase: 'implementation', implementation_run_id: null, criterion_revisions: { bytes: 'c'.repeat(64) },
+} };
+const lifecycleEntry = { ...clone(admitted), data: lifecycleBinding };
+result = await execute(native([selection, lifecycleEntry]), lifecycleInput);
+assert.equal(result.isError, false);
+assert.deepEqual(launches.at(-1).input.binding.lifecycle, lifecycleBinding.lifecycle); checks++;
+for (const fault of ['run', 'phase', 'review', 'criteria', 'revision']) {
+  const entry = clone(lifecycleEntry);
+  if (fault === 'run') entry.data.lifecycle.native_run_id = 0;
+  if (fault === 'phase') entry.data.lifecycle.phase = 'done';
+  if (fault === 'review') entry.data.lifecycle.phase = 'review';
+  if (fault === 'criteria') entry.data.lifecycle.criterion_revisions = { other: 'c'.repeat(64) };
+  if (fault === 'revision') entry.data.lifecycle.criterion_revisions.bytes = 'not-a-hash';
+  await held(native([selection, entry]), lifecycleInput);
+}
+const unboundCriteria = { ...clone(admitted), data: { ...binding, request_sha256: hash(lifecycleInput) } };
+await held(native([selection, unboundCriteria]), lifecycleInput);
 result = await execute(native([]));
 assert.equal(result.isError, false); assert.deepEqual(launches.at(-1).input, params);
 assert.ok(!launches.at(-1).argv.includes('--native-workflow-request')); checks++;
