@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -104,7 +105,70 @@ def _load_receipt(root: Path, path_value: Any, expected_sha256: Any) -> tuple[Pa
     return path, receipt, digest
 
 
-def compile_closeout(root: Path, request: Mapping[str, Any]) -> dict[str, Any]:
+def _checked_workflow():
+    """Reuse the installed supervisor and its existing reviewed runtime pins."""
+    directory = Path(__file__).resolve().parent
+    config = json.loads((directory / "everyday-runtime.json").read_bytes())
+    source = directory / "everyday_workflow.py"
+    _require(_sha256(source.read_bytes()) == config.get("helper_sha256"),
+             "workflow helper source differs")
+    specification = importlib.util.spec_from_file_location("pi_closeout_workflow", source)
+    helper = importlib.util.module_from_spec(specification)
+    specification.loader.exec_module(helper)
+    _, engine = helper.runtime_engine(config["runtime"], config["runtime_manifest_sha256"],
+                                      config["engine_sha256"])
+    return helper, engine
+
+
+def _bound_receipt(root, identity, request, task_snapshot, receipt_path, receipt, receipt_sha256):
+    helper, engine = _checked_workflow()
+    task_root = _receipt_task_root(root, receipt_path)
+    specification = receipt_path.parent / "task.json"
+    plan_path = receipt_path.parent / "plan.json"
+    spec_bytes, plan_bytes = specification.read_bytes(), plan_path.read_bytes()
+    # This also re-derives live contract/control bytes, outputs, process traces
+    # and the event chain. Receipt-shaped JSON alone is insufficient.
+    checked = engine.verify_receipt(task_root, specification, receipt_path)
+    contract = json.loads(spec_bytes)
+    _require(checked.get("status") == "verified"
+             and checked.get("run_id") == receipt["run_id"]
+             and checked.get("task_id") == contract.get("task_id"), "workflow receipt run did not verify")
+    _require(_sha256(receipt_path.read_bytes()) == receipt_sha256
+             and specification.read_bytes() == spec_bytes and plan_path.read_bytes() == plan_bytes,
+             "workflow evidence changed during closeout verification")
+    for path, raw in ((specification, spec_bytes), (plan_path, plan_bytes)):
+        # The core retains supplied command-file spelling (including Windows
+        # separators), while its spec pin is POSIX. Compare the same resolved
+        # file without rewriting that already-verified receipt representation.
+        matches = [item for item in receipt.get("control_files", [])
+                   if (task_root / item["path"]).resolve(strict=True) == path.resolve(strict=True)]
+        _require(len(matches) == 1, "closeout source has missing or ambiguous workflow controls")
+        expected = {"path": matches[0]["path"], "exists": True,
+                    "size": len(raw), "sha256": _sha256(raw)}
+        _require(matches == [expected], "closeout source is not the original pinned workflow control")
+    binding = helper.validate_binding(contract.get("project_binding"), task_root)
+    _require(binding["project_root"] == str(root)
+             and binding["project_id"] == identity["project_id"]
+             and binding["board_id"] == identity["board_id"], "workflow binding belongs to another project")
+    _require(binding["task_id"] == request["task_id"]
+             and binding["card_id"] == request["card_id"], "workflow binding belongs to another task/card")
+    _require(isinstance(task_snapshot, Mapping)
+             and isinstance(task_snapshot.get("task"), Mapping), "live original task snapshot is required")
+    task = task_snapshot["task"]
+    _require(task.get("id") == binding["card_id"]
+             and task.get("tenant") == identity["board_id"], "live original task identity differs")
+    parents = task_snapshot.get("parents")
+    _require(isinstance(parents, list) and all(isinstance(item, str) for item in parents)
+             and len(parents) == len(set(parents)), "live task prerequisites are incomplete")
+    definition = {key: task.get(key) for key in ("title", "body", "completion_contract")}
+    definition["parents"] = sorted(parents)
+    _require(definition == binding["task_definition"], "original task definition changed after execution")
+    plan = json.loads(plan_bytes)
+    _require(plan.get("binding") == binding, "workflow plan and contract binding differ")
+    return binding
+
+
+def compile_closeout(root: Path, request: Mapping[str, Any], *, task_snapshot=None) -> dict[str, Any]:
     root = root.expanduser().resolve(strict=True)
     identity = load_identity(root)
     required = {"task_id", "card_id", "receipt_path", "receipt_sha256", "summary", "lessons"}
@@ -117,6 +181,7 @@ def compile_closeout(root: Path, request: Mapping[str, Any]) -> dict[str, Any]:
     lessons = [_text(item, "lesson", 2000) for item in lessons]
     _require(len(lessons) == len(set(lessons)), "lessons must be unique")
     receipt_path, receipt, receipt_sha256 = _load_receipt(root, request["receipt_path"], request["receipt_sha256"])
+    binding = _bound_receipt(root, identity, request, task_snapshot, receipt_path, receipt, receipt_sha256)
 
     record = {
         "schema": SCHEMA,
@@ -124,6 +189,7 @@ def compile_closeout(root: Path, request: Mapping[str, Any]) -> dict[str, Any]:
         "board_id": identity["board_id"],
         "task_id": task_id,
         "card_id": card_id,
+        "binding": binding,
         "summary": summary,
         "lessons": lessons,
         "receipt": {

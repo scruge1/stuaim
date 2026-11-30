@@ -20,6 +20,9 @@ assert.ok(fixture.startsWith(fs.realpathSync(options['fixture-parent']) + path.s
 const evidence = options['evidence-root'] ? fs.realpathSync(options['evidence-root']) : fixture;
 const home = path.join(fixture, 'home'), project = path.join(fixture, 'project');
 const hash = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+const ordered = value => Array.isArray(value) ? value.map(ordered) : value && typeof value === 'object'
+  ? Object.fromEntries(Object.keys(value).sort().map(key => [key, ordered(value[key])])) : value;
+const valueHash = value => createHash('sha256').update(JSON.stringify(ordered(value))).digest('hex');
 const write = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(value, null, 2) + '\n'); };
 const originalEnv = { ...process.env }, originalFetch = globalThis.fetch;
 for (const key of Object.keys(process.env)) if (!['HOME', 'USER', 'LOGNAME', 'PATH', 'LANG', 'LC_ALL', 'TMPDIR', 'TMP', 'TEMP'].includes(key)) delete process.env[key];
@@ -336,9 +339,65 @@ try {
   const rootState = (await tool('kanban_show', { task_id: root })).details.result.task.status;
   check('child-completion-does-not-accept-root', rootState !== 'done' && retained.acceptance === 'untrusted_child_result_not_root_acceptance');
   check('no-provider-key-in-child-record', !JSON.stringify(retained).includes('synthetic-test-only'));
+  if (options.case === 'binding') {
+    const calls = retained.calls.filter(call => call.name === 'workflow_step');
+    const bindings = manager.getBranch().filter(entry => entry.type === 'custom' && entry.customType === 'pi-workflow-binding/v1');
+    check('one-native-workflow-and-original-binding', calls.length === 1 && bindings.length === 1);
+    const binding = bindings[0].data, host = calls[0].result.details.host;
+    check('nested-tool-retains-actual-parent-session-and-card', binding.session_id === manager.getSessionId()
+      && binding.session_id !== retained.child_session && binding.task_id === card && binding.card_id === card
+      && binding.tool_name === 'workflow_step' && binding.project_root === project);
+    check('original-native-input-bound-before-host-execution', binding.request_sha256 === valueHash(calls[0].input)
+      && valueHash(host.binding) === valueHash(binding) && host.binding_sha256 === valueHash(binding));
+    const live = (await tool('kanban_show', { task_id: card })).details.result;
+    const definition = { title: live.task.title, body: live.task.body,
+      completion_contract: live.task.completion_contract, parents: [...live.parents].sort() };
+    const identity = JSON.parse(fs.readFileSync(path.join(project, '.icm/project.json')));
+    check('bound-original-definition-and-project-match-native-board', valueHash(binding.task_definition) === valueHash(definition)
+      && binding.task_definition_sha256 === valueHash(definition)
+      && binding.project_id === identity.project_id && binding.board_id === identity.board_id);
+    const directories = fs.readdirSync(path.join(project, '.pi-workflow'), { withFileTypes: true }).filter(item => item.isDirectory());
+    check('one-supervised-step-no-replay', directories.length === 1);
+    const step = path.join(project, '.pi-workflow', directories[0].name);
+    const specFile = path.join(step, 'task.json'), planFile = path.join(step, 'plan.json'), receiptFile = path.join(step, 'receipt.json');
+    const spec = JSON.parse(fs.readFileSync(specFile)), plan = JSON.parse(fs.readFileSync(planFile));
+    const receipt = JSON.parse(fs.readFileSync(receiptFile));
+    check('bound-plan-spec-and-host-receipt-agree', valueHash(spec.project_binding) === valueHash(binding)
+      && valueHash(plan.binding) === valueHash(binding) && host.task_spec === specFile && host.receipt === receiptFile
+      && receipt.run_id === host.run_id && receipt.status === 'accepted' && receipt.authority_cap === 'tested');
+    const control = file => receipt.control_files.some(item => item.path === path.relative(project, file).split(path.sep).join('/')
+      && item.sha256 === hash(file));
+    check('receipt-pins-original-spec-and-plan-bytes', control(specFile) && control(planFile));
+    const input = { task_id: card, card_id: card, receipt_path: receiptFile, receipt_sha256: hash(receiptFile),
+      summary: 'The declared child fixture output passed the original supplied predicate.',
+      lessons: ['Keep the original native operation and task definition attached to its verified receipt.'] };
+    const prepared = (await tool('project_closeout_prepare', input)).details.result;
+    const closeoutFile = prepared.closeout_path, closeoutHash = hash(closeoutFile);
+    const closeout = JSON.parse(fs.readFileSync(closeoutFile));
+    check('actual-project-closeout-rederives-original-receipt', prepared.authority === 'guidance_only'
+      && closeout.authority === 'verified_lesson_guidance_only'
+      && closeout.task_id === card && closeout.card_id === card
+      && valueHash(closeout.binding) === valueHash(binding) && closeout.receipt.sha256 === hash(receiptFile));
+    const wrongCard = await tool('project_closeout_prepare', { ...input, task_id: root, card_id: root }, true);
+    check('same-receipt-cannot-close-out-a-different-native-card', wrongCard.isError === true
+      && /another task\/card/i.test(wrongCard.details?.error ?? '')
+      && !fs.existsSync(path.join(project, '.icm/workspace/wiki/task-closeouts', root + '.json'))
+      && hash(closeoutFile) === closeoutHash);
+    const unchangedRoot = (await tool('kanban_show', { task_id: root })).details.result.task.status;
+    check('bound-guidance-closeout-does-not-accept-root', unchangedRoot !== 'done');
+    check('binding-sdk-errors-empty', errors.length === 0);
+    write(path.join(evidence, 'workflow-binding.json'), { binding, binding_sha256: valueHash(binding),
+      native_binding_entry_id: bindings[0].id, native_session_file: manager.getSessionFile(),
+      spec: { path: specFile, sha256: hash(specFile) }, plan: { path: planFile, sha256: hash(planFile) },
+      receipt: { path: receiptFile, sha256: hash(receiptFile), run_id: receipt.run_id },
+      closeout: { path: closeoutFile, sha256: closeoutHash, authority: prepared.authority },
+      root_status: unchangedRoot, wrong_card_refused: true,
+      scope: 'Actual Pi nested parent-tool hooks, native journal, Hermes board and supervisor action/predicate/receipt/closeout. Synthetic SSE and explicit memory observation; no real inference, independent Done acceptance or deployment claim.' });
+  } else {
   const afterReturn = await session.extensionRunner.emitToolCall({ type: 'tool_call', toolCallId: 'completed-child-admission', toolName: 'workflow_step', input: request('not-executed.txt') });
   check('matching-final-result-does-not-hold-normal-work', !afterReturn?.block);
-  if (options.case !== 'positive') {
+  }
+  if (!['positive', 'binding'].includes(options.case)) {
   const unknown = await child('unknown');
   check('recursive-tool-not-available', unknown.isError === true && latest('pi-managed-child-result/v1').toolResults.some(result => result.isError) && !unknown.details?.calls?.some(call => call.name === 'task_agent') && payloads.filter(value => value.scenario === 'unknown').every(value => !value.payload.tools.some(tool => tool.function.name === 'task_agent')));
   await route('Resume only the same declared synthetic child after inspecting the retained unknown-tool fixture outcome.', [{ kind: 'control', summary: 'Explicit fixture resume' }], 'resume');
@@ -373,7 +432,7 @@ try {
   await route('Resume only the original declared fixture after the retained abort control; no automatic replay.', [{ kind: 'control', summary: 'Explicit fixture resume for owned parent-loss qualification' }], 'resume');
   }
   }
-  if (!['positive', 'delivery'].includes(options.case)) {
+  if (!['positive', 'delivery', 'binding'].includes(options.case)) {
   manager.appendMessage({ role: 'user', content: 'Controlled native lifetime fixture under the existing captured source. No new task or scope.', timestamp: Date.now() });
   session.refreshContext();
   await session.abort(); session.dispose();
@@ -383,7 +442,10 @@ try {
 } finally {
   await session.abort(); session.dispose(); globalThis.fetch = originalFetch;
   write(path.join(evidence, options.case === 'projection' ? 'projection-native-receipt.json' : options.prepared ? 'parent-loss-child-receipt.json' : 'receipt.json'), { scope: 'Actual Pi1.4 native SDK and registered parent tools, actual Hermes/supervisor; synthetic SSE and explicit memory fixture. No real provider, managed CLI or child inference claim. Parent-loss proves only its recorded owned SDK/guard fixture; in-memory children cannot resume.', source, fixture,
-    source_sha256: Object.fromEntries(['adapters/pi/project-workflow/managed-child.ts', 'adapters/pi/project-workflow/pi-kanban.ts', 'adapters/pi/intake/request-intake-138.ts'].map(name => [name, hash(path.join(source, name))])),
+    source_sha256: Object.fromEntries(['adapters/pi/project-workflow/managed-child.ts', 'adapters/pi/project-workflow/pi-kanban.ts',
+      'adapters/pi/project-workflow/everyday-workflow.ts', 'adapters/pi/project-workflow/everyday_workflow.py',
+      'adapters/pi/project-workflow/project_closeout.py', 'adapters/pi/project-workflow/pi_kanban.py',
+      'adapters/pi/intake/request-intake-138.ts'].map(name => [name, hash(path.join(source, name))])),
     checks, trace, payloads, elapsed_seconds: (Date.now() - started) / 1000, actual_network_requests: 0 });
   for (const name of Object.keys(process.env)) if (!(name in originalEnv)) delete process.env[name]; Object.assign(process.env, originalEnv);
   console.log(JSON.stringify({ fixture, checks: checks.length, elapsed_seconds: (Date.now() - started) / 1000 }));

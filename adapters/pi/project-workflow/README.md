@@ -220,6 +220,44 @@ only its exact successful host verification resolves that inspected failure.
 Oversized diagnostics remain held; this route does not add a paged reader or
 qualify natural model-driven repair.
 
+## Original operation binding and closeout
+
+For `workflow_step` in an admitted project, the coordinator records a
+`pi-workflow-binding/v1` entry in the existing native session branch. It binds
+the actual tool call and session to the selected project, board, logical task
+and card, the submitted input hash, and the card's current title, full body,
+completion contract and prerequisites. The public board does not have the
+private criterion-revision contract; no extra criteria are inferred here.
+
+The host extension consumes that exact entry before launching the existing
+Python supervisor. It rejects missing/duplicate bindings and changed input,
+session or selection. A valid standalone Pi session with no project selection
+retains the standalone supervisor route. Missing native context cannot silently
+select that route. The supervisor pins the original binding in `task.json` and
+`plan.json`, alongside its existing action/check files and process evidence.
+
+Delayed results are audited against the captured original project/card.
+Changing navigation does not transfer the result to another task. A changed
+definition, mismatched host result, interrupted session or audit failure adds
+a held audit record and preserves the original result content, details and
+structured result. Inspect the retained evidence; do not replay the action to
+repair attribution. A tool returning successfully is not a completed task.
+
+`project_closeout_prepare` now requires a receipt from a bound operation. It
+reuses the installed runtime manifest/helper/engine pins and the existing
+supervisor's `verify_receipt` to re-derive the contract, control files, output
+bytes, process traces and event chain. Under the existing board lock it then
+checks the live original task/card and unchanged definition. Receipt flags,
+matching output bytes or board status alone are insufficient. This check does
+not rerun the predicate or independently assess the user's complete goal.
+
+Existing closeout records and historical unbound receipts remain readable.
+An unbound receipt cannot be given a new task/card identity after the fact.
+Use the existing owner-reviewed runtime update and reload procedure to adopt
+these helper changes. Replaying historical effects to obtain a binding is not
+an update procedure. New closeouts remain guidance; independent review and
+SSOT authority retain their separate controls.
+
 ## Bounded board views
 
 `pi-kanban.ts` imports `kanban-reply-projector.mjs`. Keep both files and the

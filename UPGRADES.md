@@ -5,6 +5,49 @@ and remaining adoption limits. Extend this file with later accepted changes.
 Keep private transcripts, machine locators, credentials, and generated run state
 out of the public repository. Git records the resulting commit after publication.
 
+## Keep supervised operations attached to their original task — 2026-11-30
+
+Parent: `90d16844d52aa51fef1504de144b21fc6b389ce6`.
+
+The coordinator previously attached an execution result to the card selected
+when the result returned. Closeout checked receipt flags and output hashes,
+but did not re-derive the supervisor's evidence or require the receipt to
+belong to the supplied task/card. A delayed result or a sibling task could
+therefore acquire an incorrect attribution.
+
+The existing native journal now records a per-call workflow binding after
+admission. It retains the actual session and call ID, original project/board,
+task and card IDs, exact input hash, and current title, full body, completion
+contract and prerequisites. Native navigation is rechecked after awaited
+admission reads. The existing supervisor pins the binding in its plan and
+task contract, runs its usual action and predicate, and returns the same
+binding with the original process and receipt evidence. Missing context or
+changed native input/selection refuses before the host action starts.
+
+Result audit uses the captured project/card. A changed definition, mismatched
+host result or failed audit retains the original content, details and native
+structured result and adds a held audit record. It never reruns the action.
+New closeouts invoke the reviewed supervisor's existing `verify_receipt`,
+then compare the original binding with the live card under the board lock.
+Historical unbound receipts remain readable but cannot be relabelled as new
+card-bound closeouts. Existing closeout and memory records remain guidance.
+
+This adapts the reusable original-task and current-evidence checks from the
+November lifecycle work. It does not port private Studio routing, native
+claims, criterion-revision coverage, independent reviewer completion or the
+newer Hermes dispatcher. The original lifecycle record demonstrated finish
+and handoff; its later independent-Done checks still refused acceptance.
+
+Validation uses `test_pi_execution_binding.py`, `test_pi_workflow_binding.py`,
+the existing workflow/budget/recovery tests, and the `--case binding` path in
+`test_pi_managed_child_native.mjs`. The Python journey runs real action and
+verifier processes with an explicit forwarding guard fixture; it does not
+qualify process-tree ownership. The native fixture uses actual pinned Pi,
+Hermes and supervisor components with synthetic provider responses. Closeout
+re-derives evidence bytes without rerunning the predicate; it does not prove
+semantic task acceptance or authenticate against a writer acting as the same
+OS user. Installation/adoption and real-model compliance remain separate.
+
 ## Recognise verified Node session owners named MainThread — 2026-11-29
 
 Parent: `41b32e1c351ccd929d73f02ff66376a5e905478a`.

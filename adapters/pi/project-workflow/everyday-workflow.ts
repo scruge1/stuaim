@@ -96,6 +96,35 @@ export default function (pi: ExtensionAPI) {
     }
     return { outer_timeout_seconds: (action + 15) + 2 * (check + 15) + 60 };
   };
+  const canonical = (value: any): string => {
+    if (value === null || typeof value !== 'object') return JSON.stringify(value);
+    if (Array.isArray(value)) return '[' + value.map(canonical).join(',') + ']';
+    return '{' + Object.keys(value).sort().map(key => JSON.stringify(key) + ':' + canonical(value[key])).join(',') + '}';
+  };
+  const workflowBinding = (id: string, params: any, ctx: any) => {
+    const branch = ctx?.sessionManager?.getBranch?.();
+    const session = ctx?.sessionManager?.getSessionId?.();
+    if (!Array.isArray(branch) || typeof session !== 'string' || !session)
+      throw new Error('Native session context is unavailable; workflow effects remain held');
+    const selection = [...branch].reverse().find((entry: any) =>
+      entry.type === 'custom' && entry.customType === 'pi-kanban-selection/v1')?.data;
+    const callBindings = branch.filter((entry: any) => entry.type === 'custom'
+      && entry.customType === 'pi-workflow-binding/v1' && entry.data?.tool_call_id === id);
+    const matches = callBindings.filter((entry: any) => entry.data.session_id === session);
+    if (!matches.length && !selection && !callBindings.length) return null; // Valid standalone native session, no board binding.
+    if (matches.length !== 1) throw new Error('Exactly one native operation binding is required before project work');
+    const binding = matches[0].data;
+    if (binding.schema !== 'pi-workflow-binding/v1' || binding.tool_name !== 'workflow_step'
+        || binding.session_id !== session
+        || binding.project_root !== selection?.project?.root
+        || binding.project_id !== selection?.project?.projectId
+        || binding.board_id !== selection?.project?.boardId
+        || binding.task_id !== selection?.task?.taskId || binding.card_id !== selection?.task?.cardId
+        || selection?.boardAdmissionFailed
+        || binding.request_sha256 !== createHash('sha256').update(canonical(params)).digest('hex'))
+      throw new Error('Native operation input, session or original task changed before execution');
+    return JSON.parse(JSON.stringify(binding));
+  };
 
   pi.registerTool({
     name: 'workflow_step', label: 'Supervised workflow step',
@@ -118,18 +147,20 @@ export default function (pi: ExtensionAPI) {
         expected_observation: Type.String({ minLength: 12, maxLength: 2000 }),
         stop_condition: Type.String({ minLength: 12, maxLength: 2000 }),
       }, { additionalProperties: false })),
-      required_skills: Type.Optional(Type.Array(Type.String({ description: 'Installed skill names required for specialized work; read each SKILL.md fully first.' }))) }),
-    async execute(_id: string, params: any, signal?: AbortSignal) {
+      required_skills: Type.Optional(Type.Array(Type.String({ description: 'Installed skill names required for specialized work; read each SKILL.md fully first.' }))) }, { additionalProperties: false }),
+    async execute(_id: string, params: any, signal?: AbortSignal, _update?: any, ctx?: any) {
       if (signal?.aborted) return { content: [{ type: 'text', text: 'Cancelled before execution.' }], details: { ok: false } };
       let budget: { outer_timeout_seconds: number };
-      try { budget = timeoutBudget(params); }
+      let binding: any;
+      try { budget = timeoutBudget(params); binding = workflowBinding(_id, params, ctx); }
       catch (error) {
         const record = { status: 'rejected', authority: 'none', reason: String(error) };
         return { content: [{ type: 'text', text: JSON.stringify(record) }], details: { ok: false, host: record }, isError: true };
       }
       const result = await new Promise<{ rc: number; out: string; error: string }>((resolve) => {
         const child = execFile(configuration.python, ['-B', helper, configuration.runtime,
-          configuration.runtime_manifest_sha256, configuration.engine_sha256, '--interactive-owner'],
+          configuration.runtime_manifest_sha256, configuration.engine_sha256, '--interactive-owner',
+          ...(binding === null ? [] : ['--native-workflow-request'])],
           { env: { PATH: process.env.PATH || '', LANG: process.env.LANG || 'C.UTF-8' },
             maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
               clearTimeout(deadline);
@@ -142,13 +173,16 @@ export default function (pi: ExtensionAPI) {
         const deadline = setTimeout(cancel, budget.outer_timeout_seconds * 1000);
         signal?.addEventListener('abort', cancel, { once: true });
         child.stdin?.on('error', () => cancel());
-        child.stdin?.write(JSON.stringify(params) + '\n');
+        child.stdin?.write(JSON.stringify(binding === null ? params : { request: params, binding }) + '\n');
         if (signal?.aborted) cancel();
       });
       let record: any;
       try { record = JSON.parse(result.out); }
       catch { record = { status: 'failed', authority: 'none', reason: result.error || 'Missing host result' }; }
-      const ok = result.rc === 0 && record.status === 'supplied_predicate_passed' && !signal?.aborted;
+      const bound = binding === null || (canonical(record.binding) === canonical(binding)
+        && record.binding_sha256 === createHash('sha256').update(canonical(binding)).digest('hex'));
+      const ok = result.rc === 0 && record.status === 'supplied_predicate_passed' && !signal?.aborted && bound;
+      if (!bound) record = { ...record, binding_error: 'Host result did not retain the original operation binding; inspect evidence, never replay the action' };
       return { content: [{ type: 'text', text: JSON.stringify(record) }], details: { ok, host: record }, isError: !ok };
     },
   });

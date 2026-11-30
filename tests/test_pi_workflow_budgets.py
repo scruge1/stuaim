@@ -103,6 +103,8 @@ await module.evaluate();const hooks=new Map(),tools=new Map();
 const pi={registerTool(tool){tools.set(tool.name,tool);},on(name,handler){if(!hooks.has(name))hooks.set(name,[]);hooks.get(name).push(handler);},
  getAllTools(){return[{name:'read'},{name:'workflow_step'}];},getActiveTools(){return['read','workflow_step'];},setActiveTools(){}};
 module.namespace.default(pi);const tool=tools.get('workflow_step');assert.ok(tool);
+const executionContext={sessionManager:{getBranch:()=>[],getSessionId:()=>'budget-fixture-session'}};
+const execute=(id,input,signal)=>tool.execute(id,input,signal,undefined,executionContext);
 for(const name of ['action_timeout_seconds','check_timeout_seconds']){
  assert.equal(tool.parameters.properties[name].type,'integer');assert.equal(tool.parameters.properties[name].minimum,1);assert.equal(tool.parameters.properties[name].maximum,86385);}
 assert.match(tool.description,/multiple related steps/);
@@ -113,21 +115,21 @@ await fire('tool_result',{toolName:'read',input:{path:skill},content:[{type:'tex
 const base={objective:'Useful long operation',cwd:root,action:['python','worker.py'],verify:['python','check.py'],outputs:['output.txt']};
 for(const [fields,ms]of [[{},780000],[{action_timeout_seconds:3600,check_timeout_seconds:120},3945000],
  [{action_timeout_seconds:86385,check_timeout_seconds:86385},259260000]]){
- const result=await tool.execute('call',{...base,...fields});assert.equal(result.isError,false);assert.equal(timers.at(-1).ms,ms);assert.ok(timers.at(-1).cleared);assert.equal(launches.at(-1).ends,0);
+ const result=await execute('call',{...base,...fields});assert.equal(result.isError,false);assert.equal(timers.at(-1).ms,ms);assert.ok(timers.at(-1).cleared);assert.equal(launches.at(-1).ends,0);
  for(const [key,value]of Object.entries(fields))assert.equal(launches.at(-1).request[key],value);
 }
 for(const key of ['action_timeout_seconds','check_timeout_seconds'])for(const value of [null,true,false,'3600',1.5,0,-1,86386,86400,Infinity,NaN]){
- const before=launches.length;const input={...base,[key]:value};const result=await tool.execute('bad',input);
+ const before=launches.length;const input={...base,[key]:value};const result=await execute('bad',input);
  assert.equal(result.isError,true);assert.equal(launches.length,before);assert.match(JSON.parse(result.content[0].text).reason,/1..86385/);
  assert.equal((await fire('tool_call',{toolName:'workflow_step',input})).block,true);
 }
 for(const key of ['_action_timeout','_check_timeout','_worker_timeout']){
- const before=launches.length;assert.equal((await tool.execute('hidden',{...base,[key]:1})).isError,true);assert.equal(launches.length,before);
+ const before=launches.length;assert.equal((await execute('hidden',{...base,[key]:1})).isError,true);assert.equal(launches.length,before);
 }
-const aborted=new AbortController();aborted.abort();const before=launches.length;await tool.execute('cancel',base,aborted.signal);assert.equal(launches.length,before);
-mode='pending';const pending=tool.execute('deadline',{...base,action_timeout_seconds:3600});const timer=timers.at(-1);assert.equal(timer.ms,3795000);
+const aborted=new AbortController();aborted.abort();const before=launches.length;await execute('cancel',base,aborted.signal);assert.equal(launches.length,before);
+mode='pending';const pending=execute('deadline',{...base,action_timeout_seconds:3600});const timer=timers.at(-1);assert.equal(timer.ms,3795000);
 assert.equal(launches.at(-1).ends,0);timer.fn();assert.equal((await pending).isError,true);assert.equal(launches.at(-1).ends,1);
-const abort=new AbortController();const active=tool.execute('abort',base,abort.signal);abort.abort();assert.equal((await active).isError,true);assert.equal(launches.at(-1).ends,1);
+const abort=new AbortController();const active=execute('abort',base,abort.signal);abort.abort();assert.equal((await active).isError,true);assert.equal(launches.at(-1).ends,1);
 console.log('Declared workflow budgets, fixed timers and existing owner-pipe cancellation passed');
 '''
         with tempfile.TemporaryDirectory() as directory:
