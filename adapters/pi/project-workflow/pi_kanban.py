@@ -593,7 +593,7 @@ def execute(request: Mapping[str, Any]) -> dict[str, Any]:
                     result = {"resumed": False, **show(conn, card_id, tenant)}
         elif action == "project_closeout_prepare":
             card_id = identifier(request.get("card_id"), "card_id")
-            show(conn, card_id, tenant)
+            original_task = show(conn, card_id, tenant)
             result = compile_closeout(root, {
                 "task_id": request.get("task_id"),
                 "card_id": card_id,
@@ -601,7 +601,7 @@ def execute(request: Mapping[str, Any]) -> dict[str, Any]:
                 "receipt_sha256": request.get("receipt_sha256"),
                 "summary": request.get("summary"),
                 "lessons": request.get("lessons"),
-            })
+            }, task_snapshot=original_task)
             kb.add_comment(conn, card_id, CREATOR, f"Verified project closeout prepared at {result['closeout_path']} with SHA-256 {result['closeout_sha256']}. Durable memory remains pending independent write and readback.")
         elif action == "project_skill_candidate_compile":
             result = compile_candidate(root, {

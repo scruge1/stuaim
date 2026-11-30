@@ -1,13 +1,38 @@
 # November 2026 engineering status
 
-**Reviewed:** 29 November 2026
-**Public source baseline:** `c8eb2878f4fbe3daf2c5a3e2addaa98788496fbc`
+**Reviewed:** 30 November 2026
+**Current update parent:** `90d16844d52aa51fef1504de144b21fc6b389ce6`
+(merged PR #99).
+**Earlier reconciliation baseline:** `c8eb2878f4fbe3daf2c5a3e2addaa98788496fbc`
 (9 November 2026).
 **Scope:** reconcile portable source with work since the previous public
 update. A source port, a package test and adoption by an installed home are
 different milestones.
 
-## Changes in this update
+## Original task binding and closeout — 30 November
+
+The next portable lifecycle slice extends the existing Pi coordinator and
+supervisor. Admission captures the actual session/call, original project and
+card, submitted input and full current task definition. The supervisor pins
+that binding in its existing contract and plan. A delayed result is audited
+against its original card, and changed or unmatched evidence is held with
+the original result preserved.
+
+Closeout now reuses the pinned supervisor's receipt verification and checks
+the live original card and definition. A sibling card cannot consume the
+receipt, and a changed requirement cannot inherit its earlier closeout.
+Historical unbound receipts remain readable; replaying their effects is not
+a migration procedure. Closeout is still verified-operation guidance, with
+no independent-review or board-completion authority.
+
+This closes one concrete gap in the lifecycle row below. It does not establish
+the complete definition-of-done workflow. The local finish/handoff repair and
+the newer native Hermes artifact-review/continuation work are separate source
+and dependency tracks. Later native review attempts in the original lifecycle
+track still refused independent Done, even where an assessment document said
+accepted. The public port preserves that distinction.
+
+## Earlier source update — 29 November
 
 The source review found four bounded changes that can be reproduced without
 the original machine, its services or private project data. They extend the
@@ -53,8 +78,8 @@ environment. It is not installed by this public update.
 
 | Workstream | Evidence and useful behavior to retain | Remaining public integration |
 | --- | --- | --- |
-| Task lifecycle and definition of done | Selected-profile repairs bind effects and finish calls to the original task, current criteria, owner, session and actual process. | Adapt to the portable workflow and run a complete ordinary task through start, effects, finish and independent review. Preserve uncertain claims without replaying an effect. |
-| Continuous native work | Recent local dispatch and budget-yield work preserves an existing task across clean process exits and resumes with its next action. | The newer native runtime and its board are separate dependencies. Reproduce cancellation, owner pause, crash, no-progress and same-task continuation before adding an adapter. A running dispatcher does not establish completed useful work. |
+| Task lifecycle and definition of done | Original operation/card/definition binding and receipt-based closeout are now adapted to the portable workflow. Selected-profile finish/handoff and current-criterion checks provide further source evidence. | Port and qualify criterion revisions, actual owner/process lifecycle and independent review through one complete ordinary task. The current closeout remains guidance; preserve uncertain claims without replaying an effect. |
+| Continuous native work | The 30 November local source record includes same-card budget yields, durable handoffs, narrowly classified judge-outage retries and hash-bound artifact review. Controlled native fixtures exercise multiple real worker processes. | Recover the pinned newer Hermes implementation and qualify its dependency change before adapting the existing public route. Preserve cancellation, owner pause, crash and no-progress holds. Live missing-manifest/reviewer-receipt holds show that gate correctness does not establish autonomous compliance or completed useful work. |
 | Research freshness | Local intake work preserves original observation dates, recovers indexing and acknowledgement failures, and avoids duplicate research jobs. | Adapt the existing public research request/outcome path and test stale evidence, delayed indexing and recovery without a second generation or rewritten receipt. |
 | Model and GPU planning | Model-specific KV accounting, context slots, model settings and GPU/RAM offload have been investigated and exercised locally. | Publish reproducible capability and measurement contracts. Reservation, drain, swap and resume must use the selected owner's resource manager. Loaded weights alone do not establish an active request; low sampled utilization alone does not grant permission to evict a model. |
 | Research synthesis and lessons | The observed-call repair makes execution reconstructable. | Candidate comparison, critique, assessment, synthesis and lesson applicability at the point of use remain separate integration work. Observations do not establish factual truth or independent model families. |
@@ -80,6 +105,35 @@ Use the focused tests documented with each component. Native fixtures need
 their exact runtime packages; a skipped native fixture is not a pass. The
 research observation fixture uses controlled provider responses, and the
 managed-child fixture tests delivery and cleanup without a real model.
+
+### 30 November lifecycle qualification
+
+The focused coordinator fixture passes 40 controls. The complete host
+extension fixture passes 23 controls, including missing/changed admission,
+inherited fork entries, incorrect returned bindings and standalone-session
+compatibility. Fourteen Python workflow-binding tests include real action,
+negative-control and verifier subprocesses, source drift during closeout,
+cross-task receipt reuse and portable control-path spelling. The existing
+project-workflow, budget, recovery, predicate and enforcement suites remain
+part of the focused qualification.
+
+The actual Pi 1.4/Hermes fixture passes all 23 binding checks through a managed
+child, supervised operation and original-card closeout. It uses synthetic SSE
+responses and an explicit memory observation, with no actual model inference
+or network requests. The root remains `todo`; closeout remains guidance. The
+last portable control-path comparison is additionally checked against the
+retained native operation without replaying its action. This is fixture
+qualification, not adoption by an existing installed home.
+
+The initial complete local command ran 1,129 Python tests and all seven
+offline self-tests. Its overall result was **failed**: four process-guard
+tests require a procfs children interface absent from this executor, and two
+bootstrap checks met the temporary volume's 8 GiB refusal. Rechecking the
+bootstrap tests on the larger workspace volume passed the general plan; the
+local-CPU plan correctly retained its separate 20 GiB requirement. No
+process-ownership or capacity check was relaxed. The complete Linux/Windows
+CI gates must qualify the published commit independently of these local
+environment limitations.
 
 ### 29 November candidate results
 

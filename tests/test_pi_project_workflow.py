@@ -83,7 +83,8 @@ const spawn = (_python, argv = [], options = {}) => {
     if (request.action === 'show') {
       const task = tasks.get(request.task_id);
       if (!task) { child.stdout.emit('data',Buffer.from(JSON.stringify({schema:'pi-kanban-result/v1',ok:false,error:'missing card'}))); child.emit('close',1); return; }
-      result = { task:{id:task.id,status:task.status},parents:task.parents };
+      result = { task:{id:task.id,status:task.status,tenant:board,title:'Fixture '+task.id,
+        body:'Original authorized task definition',completion_contract:'local-only'},parents:task.parents };
     }
     if (request.action === 'create') result = { task:{id:'task-1',status:'ready'} };
     child.stdout.emit('data',Buffer.from(JSON.stringify({schema:'pi-kanban-result/v1',ok:true,result})));
@@ -110,6 +111,7 @@ await module.link(specifier => {
 });
 await module.evaluate();
 const branch = [], hooks = new Map(), tools = new Map();
+const selection = () => branch.filter(entry => entry.customType === 'pi-kanban-selection/v1').at(-1).data;
 const pi = {
   on(name,handler) { if(!hooks.has(name))hooks.set(name,[]); hooks.get(name).push(handler); },
   registerTool(tool){ tools.set(tool.name,tool); },
@@ -139,7 +141,9 @@ const discover = async(memory='native') => {
   await fire('tool_result',{toolName:'project_knowledge_query',details:{ok:true}});
 };
 const admit = () => invoke('project_admit',{project_root:'/project'});
-const execute = () => fire('tool_call',{toolName:'workflow_step'});
+let executionSequence = 0;
+const execute = () => fire('tool_call',{toolName:'workflow_step',toolCallId:'selection-fixture-'+(++executionSequence),
+  input:{objective:'Fixture step',cwd:'/project',action:['fixture-action'],verify:['fixture-check'],outputs:['artifact.txt']}});
 assert.equal((await execute()).block,true);
 await admit(); await invoke('kanban_create',{title:'Owner-authorized task'});
 const promptEvent={systemPrompt:'Native base',systemPromptOptions:{sections:{}}};
@@ -202,9 +206,9 @@ await discover('validated'); assert.equal(await execute(),undefined); // An empt
 await fire('input',{source:'interactive',text:'Continue this task'});
 assert.equal(await execute(),undefined); // A new input preserves navigation.
 await invoke('kanban_create',{title:'Another queued task'});
-assert.equal(branch.at(-1).data.task.cardId,'task-1'); // Creation does not replace selection.
+assert.equal(selection().task.cardId,'task-1'); // Creation does not replace selection.
 await invoke('kanban_select',{task_id:'task-2'});
-assert.equal(branch.at(-1).data.task.cardId,'task-2');
+assert.equal(selection().task.cardId,'task-2');
 await fire('before_agent_start',promptEvent);
 assert.ok(promptEvent.systemPromptOptions.sections.pi_kanban_selection.includes('"card_id":"task-2"'));
 assert.notEqual(promptEvent.systemPromptOptions.sections.pi_kanban_selection,firstNavigation,
@@ -229,7 +233,7 @@ assert.equal(await fire('tool_call',{toolName:'project_create',input:{name:'new-
 assert.equal((await execute()).block,true,'creation starts with old selection held');
 const created = await invoke('project_create',{name:'new-one'});
 assert.equal(created.isError,undefined);
-let selected = branch.at(-1).data;
+let selected = selection();
 assert.equal(selected.project.root,join(process.env.AGENT_HOME,'projects','new-one'));
 assert.equal(selected.task,null); assert.equal(selected.boardAdmissionFailed,false);
 assert.equal((await execute()).block,true,'creation never selects a ready task');
@@ -237,7 +241,7 @@ tasks.set('new-task',{id:'new-task',status:'ready',parents:[]}); await invoke('k
 const missing = (await execute()).reason;
 for (const name of ['agent_capabilities','system_tool_query','validated_memory_query','project_knowledge_query']) assert.ok(missing.includes(name));
 createFailure=true; assert.equal((await invoke('project_create',{name:'partial'})).isError,true); createFailure=false;
-selected=branch.at(-1).data; assert.equal(selected.project,null);assert.equal(selected.task,null);assert.equal(selected.boardAdmissionFailed,true);
+selected=selection(); assert.equal(selected.project,null);assert.equal(selected.task,null);assert.equal(selected.boardAdmissionFailed,true);
 await fire('before_agent_start',promptEvent);
 assert.equal(promptEvent.systemPromptOptions.sections.pi_kanban_selection,undefined,
   'Failed project creation must remove stale navigation from the model prompt');
@@ -255,17 +259,17 @@ const beforeReply = await tools.get('project_create').execute('abort-before-admi
 abortBeforeAdmission=undefined;
 assert.equal(beforeReply.isError,true,'abort before readmission must hold selection');
 assert.equal(requests.some(request=>request.project_root===join(process.env.AGENT_HOME,'projects','abort-before-admit')),false);
-assert.equal(branch.at(-1).data.project,null);assert.equal(branch.at(-1).data.task,null);
+assert.equal(selection().project,null);assert.equal(selection().task,null);
 // Abort after readmission resolves and removes its listener, before selection.
 const afterBoundary = new AbortController(); abortAfterAdmission=afterBoundary;
 const afterReply = await tools.get('project_create').execute('abort-after-admit',{name:'abort-after-admit'},afterBoundary.signal);
 abortAfterAdmission=undefined;
 assert.equal(afterReply.isError,true,'abort after readmission must hold selection');
 assert.ok(requests.some(request=>request.project_root===join(process.env.AGENT_HOME,'projects','abort-after-admit')));
-assert.equal(branch.at(-1).data.project,null);assert.equal(branch.at(-1).data.task,null);
+assert.equal(selection().project,null);assert.equal(selection().task,null);
 await admit();await invoke('kanban_select',{task_id:'task-1'});
 for(const name of ['agent_capabilities','system_tool_query','validated_memory_query','project_knowledge_query']) assert.ok((await execute()).reason.includes(name),'abort keeps discovery invalid: '+name);
-await admit();assert.equal(branch.at(-1).data.project.root,'/project','external adoption remains available');
+await admit();assert.equal(selection().project.root,'/project','external adoption remains available');
 assert.equal(requests.at(-1).initialize,undefined,'default adoption does not initialize');
 console.log('project creation coordinator cases passed');
 '''

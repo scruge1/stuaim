@@ -26,6 +26,34 @@ const RARE_PROJECT_TOOLS = [
 ] as const;
 
 type Reply = { schema: string; ok: boolean; action?: string; result?: unknown; limits?: string[]; error?: string };
+type TaskDefinition = { title: string; body: string | null; completion_contract: string | null; parents: string[] };
+type WorkflowBinding = {
+  schema: 'pi-workflow-binding/v1'; session_id: string; tool_call_id: string; tool_name: 'workflow_step';
+  project_root: string; project_id: string; board_id: string; task_id: string; card_id: string;
+  task_definition: TaskDefinition; task_definition_sha256: string; request_sha256: string;
+};
+function canonical(value: any): string {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return JSON.stringify(value);
+  if (typeof value === 'number' && Number.isFinite(value)) return JSON.stringify(value);
+  if (Array.isArray(value)) return '[' + Array.from(value, item => canonical(item)).join(',') + ']';
+  if (value && typeof value === 'object') return '{' + Object.keys(value).sort()
+    .map(key => JSON.stringify(key) + ':' + canonical(value[key])).join(',') + '}';
+  throw new Error('Native execution evidence must be finite JSON');
+}
+function valueHash(value: any): string {
+  return createHash('sha256').update(canonical(value)).digest('hex');
+}
+function taskDefinition(shown: any): TaskDefinition {
+  const task = shown?.task;
+  if (typeof task?.title !== 'string' || !(task.body === null || typeof task.body === 'string')
+      || !(task.completion_contract === null || typeof task.completion_contract === 'string')
+      || !Array.isArray(shown.parents)
+      || shown.parents.some((id: any) => typeof id !== 'string' || !id)
+      || new Set(shown.parents).size !== shown.parents.length)
+    throw new Error('The original task definition or prerequisites are incomplete');
+  return { title: task.title, body: task.body, completion_contract: task.completion_contract,
+    parents: [...shown.parents].sort() };
+}
 const offsetSchema = () => Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
 const viewSchema = Type.Object({
   before_id: Type.Optional(offsetSchema()),
@@ -172,6 +200,11 @@ export default function (pi: ExtensionAPI) {
     pi.setActiveTools([...new Set([...active, ...RARE_PROJECT_TOOLS])]);
   };
   const pendingConsultations = new Map<string, { taskId: string; cardId?: string; objective: string; draftPlan: string }>();
+  const seenExecutions = new Set<string>();
+  const pendingExecutions = new Map<string, {
+    session: string; tool: string; project: { root: string; projectId: string; boardId: string };
+    task: { taskId: string; cardId: string }; requestHash: string; binding?: WorkflowBinding;
+  }>();
   let activeProject: { root: string; projectId: string; boardId: string } | null = null;
   let activeTask: { taskId: string; cardId: string } | null = null;
   let boardAdmissionFailed = false;
@@ -229,10 +262,13 @@ export default function (pi: ExtensionAPI) {
         boardId: result.identity.board_id };
       boardAdmissionFailed = saved.boardAdmissionFailed === true;
       if (saved.task) {
+        if (typeof saved.task.taskId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(saved.task.taskId)
+            || typeof saved.task.cardId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(saved.task.cardId))
+          throw new Error('Saved task/card identifiers are invalid');
         const card = await callAdapter({ action: 'show', project_root: activeProject.root,
           task_id: saved.task.cardId });
         if ((card.result as any)?.task?.id !== saved.task.cardId) throw new Error('Saved task identity changed');
-        activeTask = { taskId: saved.task.cardId, cardId: saved.task.cardId };
+        activeTask = { taskId: saved.task.taskId, cardId: saved.task.cardId };
       }
     } catch {
       activeTask = null;
@@ -717,7 +753,7 @@ export default function (pi: ExtensionAPI) {
     return { action: 'continue' };
   });
 
-  pi.on('tool_call', async (event: any) => {
+  pi.on('tool_call', async (event: any, ctx: any) => {
     if (event.toolName === 'project_create') { clearAdmission(); return; }
     if (event.toolName === 'codex_plan_consult') {
       if (!activeProject) return { block: true, reason: 'Admit the project with project_admit before planning consultation.' };
@@ -748,19 +784,59 @@ export default function (pi: ExtensionAPI) {
     }
     const project = activeProject, task = activeTask;
     try {
-      const shown = (await callAdapter(projectRequest({ action: 'show', task_id: task.cardId }))).result as any;
-      if (shown?.task?.id !== task.cardId || !['ready', 'running'].includes(shown.task.status)) {
+      const session = ctx.sessionManager.getSessionId(), id = event.toolCallId;
+      if (typeof session !== 'string' || !session || typeof id !== 'string' || !id || id.length > 256
+          || !event.input || typeof event.input !== 'object' || Array.isArray(event.input))
+        throw new Error('Actual native session, tool call ID and input are required');
+      const executionKey = canonical([session, id]);
+      if (seenExecutions.has(executionKey) || pendingExecutions.has(id)
+          || ctx.sessionManager.getBranch().some((entry: any) => entry.type === 'custom'
+            && entry.customType === 'pi-workflow-binding/v1' && entry.data?.session_id === session
+            && entry.data?.tool_call_id === id))
+        throw new Error('This native execution call ID was already admitted or attempted; inspect it without replay');
+      seenExecutions.add(executionKey);
+      const requestHash = valueHash(event.input);
+      const current = () => {
+        if (ctx.sessionManager.getSessionId() !== session || activeProject !== project || activeTask !== task
+            || ctx.signal?.aborted || valueHash(event.input) !== requestHash)
+          throw new Error('Native session, selection or submitted input changed during admission');
+      };
+      current();
+      const showTask = () => callAdapter({ action: 'show', project_root: project.root, task_id: task.cardId });
+      const shown = (await showTask()).result as any;
+      current();
+      if (shown?.task?.id !== task.cardId || shown.task.tenant !== project.boardId
+          || !['ready', 'running'].includes(shown.task.status)) {
         return { block: true, reason: 'Selected card is not runnable. Select an authorized ready task.' };
       }
-      if (!Array.isArray(shown.parents)) throw new Error('Missing prerequisite state');
-      for (const id of shown.parents) {
-        const prerequisite = (await callAdapter(projectRequest({ action: 'show', task_id: id }))).result as any;
-        if (prerequisite?.task?.id !== id || !['done', 'archived'].includes(prerequisite.task.status)) {
-          return { block: true, reason: 'Selected card has an unfinished prerequisite: ' + id };
+      const definition = taskDefinition(shown), definitionHash = valueHash(definition);
+      for (const parent of definition.parents) {
+        const prerequisite = (await callAdapter({ action: 'show', project_root: project.root, task_id: parent })).result as any;
+        current();
+        if (prerequisite?.task?.id !== parent || prerequisite.task.tenant !== project.boardId
+            || !['done', 'archived'].includes(prerequisite.task.status)) {
+          return { block: true, reason: 'Selected card has an unfinished prerequisite: ' + parent };
         }
       }
-      if (activeProject !== project || activeTask !== task) throw new Error('Selection changed during admission');
-    } catch { return { block: true, reason: 'Cannot validate the selected card and its prerequisites. Inspect the project board before execution.' }; }
+      // The original definition can change while prerequisite reads are pending.
+      const latest = (await showTask()).result as any;
+      current();
+      if (latest?.task?.id !== task.cardId || latest.task.tenant !== project.boardId
+          || !['ready', 'running'].includes(latest.task.status)
+          || valueHash(taskDefinition(latest)) !== definitionHash)
+        throw new Error('The original task definition changed during admission');
+      let binding: WorkflowBinding | undefined;
+      if (event.toolName === 'workflow_step') {
+        binding = { schema: 'pi-workflow-binding/v1', session_id: session, tool_call_id: id,
+          tool_name: 'workflow_step', project_root: project.root, project_id: project.projectId,
+          board_id: project.boardId, task_id: task.taskId, card_id: task.cardId,
+          task_definition: definition, task_definition_sha256: definitionHash, request_sha256: requestHash };
+        // The host adapter reads this native journal entry, never model-supplied labels.
+        pi.appendEntry('pi-workflow-binding/v1', binding);
+      }
+      pendingExecutions.set(id, { session, tool: event.toolName, project: { ...project }, task: { ...task }, requestHash, binding });
+    } catch (error) { return { block: true, reason: 'Cannot validate the selected card and its prerequisites: '
+      + String(error instanceof Error ? error.message : error).slice(0, 1000) + '. Inspect the original project before execution.' }; }
   });
 
   pi.on('tool_result', async (event: any, ctx: any) => {
@@ -837,14 +913,51 @@ export default function (pi: ExtensionAPI) {
       }
       return;
     }
-    if (!EXECUTION_TOOLS.has(event.toolName) || !activeTask) return;
-    const outcome = event.isError || event.details?.ok === false ? 'failed' : 'completed';
+    if (!EXECUTION_TOOLS.has(event.toolName)) return;
+    const pending = pendingExecutions.get(event.toolCallId);
+    pendingExecutions.delete(event.toolCallId);
+    const outcome = event.isError || event.details?.ok === false ? 'failed' : 'returned successfully';
     try {
-      await callAdapter(projectRequest({ action: 'comment', task_id: activeTask.cardId, comment: `${event.toolName} ${outcome}; native tool call ${event.toolCallId}.` }));
-      if (outcome === 'completed') await callAdapter(projectRequest({ action: 'knowledge_build' }));
-    } catch {
+      if (!pending || pending.tool !== event.toolName || pending.session !== ctx.sessionManager.getSessionId()
+          || valueHash(event.input) !== pending.requestHash)
+        throw new Error('The result has no matching original native execution admission');
+      if (pending.binding && outcome !== 'failed') {
+        const host = event.details?.host;
+        if (event.details?.ok !== true || host?.status !== 'supplied_predicate_passed'
+            || canonical(host.binding) !== canonical(pending.binding)
+            || host.binding_sha256 !== valueHash(pending.binding))
+          throw new Error('The successful workflow result does not bind its original admitted operation');
+        const shown = (await callAdapter({ action: 'show', project_root: pending.project.root,
+          task_id: pending.task.cardId })).result as any;
+        if (pending.session !== ctx.sessionManager.getSessionId()
+            || shown?.task?.id !== pending.task.cardId || shown.task.tenant !== pending.project.boardId
+            || valueHash(taskDefinition(shown)) !== pending.binding.task_definition_sha256)
+          throw new Error('The original task definition changed before result attribution');
+      }
+      // A selection change during execution must never redirect its audit to a new card.
+      await callAdapter({ action: 'comment', project_root: pending.project.root, task_id: pending.task.cardId,
+        comment: `${event.toolName} ${pending.binding && outcome !== 'failed' ? 'supplied predicate passed' : outcome}; native tool call ${event.toolCallId}.` });
+      if (pending.session !== ctx.sessionManager.getSessionId()) throw new Error('Native session changed during the original project audit');
+      if (outcome !== 'failed') await callAdapter({ action: 'knowledge_build', project_root: pending.project.root });
+      if (pending.session !== ctx.sessionManager.getSessionId()) throw new Error('Native session changed during the original project knowledge refresh');
+    } catch (error) {
       boardAdmissionFailed = true;
-      return { isError: true, content: [{ type: 'text', text: 'Supervised tool returned, but mandatory project audit or knowledge refresh failed. Preserve the original result and stop.' }], details: { ok: false, project_closeout: 'failed' } };
+      const audit = { schema: 'pi-project-execution-audit/v1', status: 'held', tool_call_id: event.toolCallId,
+        tool_name: event.toolName, session_id: pending?.session ?? null,
+        project_root: pending?.project.root ?? null, project_id: pending?.project.projectId ?? null,
+        board_id: pending?.project.boardId ?? null, task_id: pending?.task.taskId ?? null,
+        card_id: pending?.task.cardId ?? null,
+        binding_sha256: pending?.binding ? valueHash(pending.binding) : null,
+        reason: String(error instanceof Error ? error.message : error).slice(0, 1000) };
+      try { pi.appendEntry('pi-project-execution-audit/v1', audit); } catch { /* Preserve the original result even if journal recording fails. */ }
+      // Earlier result hooks may already have observed the original success.
+      // Persist this later audit hold in the navigation record used on reload.
+      try { saveSelection(); } catch { /* Delivery still retains the original evidence and its held outcome. */ }
+      return { isError: true, content: [...(Array.isArray(event.content) ? event.content : []),
+        { type: 'text', text: 'Supervised tool returned, but its original project audit is held: ' + audit.reason
+          + '. Preserve and inspect the original result; do not replay the action.' }],
+        details: { ...event.details, project_audit: audit },
+        ...(event.structuredContent === undefined ? {} : { structuredContent: event.structuredContent }) };
     }
   });
 }

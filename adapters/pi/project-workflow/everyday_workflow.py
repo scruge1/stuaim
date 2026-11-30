@@ -10,6 +10,56 @@ import signal
 import threading
 import uuid
 
+
+def canonical_sha256(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'),
+                                     ensure_ascii=False, allow_nan=False).encode('utf-8')).hexdigest()
+
+
+def validate_binding(binding, root):
+    """Check a host-supplied operation identity, never infer an approval from it."""
+    if not isinstance(binding, dict):
+        raise ValueError('Native workflow binding must be an object')
+    fields = {'schema', 'session_id', 'tool_call_id', 'tool_name', 'project_root',
+              'project_id', 'board_id', 'task_id', 'card_id', 'task_definition',
+              'task_definition_sha256', 'request_sha256'}
+    if set(binding) != fields or binding['schema'] != 'pi-workflow-binding/v1':
+        raise ValueError('Native workflow binding fields differ')
+    if binding['tool_name'] != 'workflow_step':
+        raise ValueError('Native binding is not for workflow_step')
+    for name in ('session_id', 'tool_call_id', 'project_id', 'board_id', 'task_id', 'card_id'):
+        value = binding[name]
+        if not isinstance(value, str) or not value.strip() or len(value) > 256:
+            raise ValueError('Invalid native workflow ' + name)
+    for name in ('task_definition_sha256', 'request_sha256'):
+        value = binding[name]
+        if not isinstance(value, str) or len(value) != 64 or any(ch not in '0123456789abcdef' for ch in value):
+            raise ValueError('Invalid native workflow ' + name)
+    definition = binding['task_definition']
+    if not isinstance(definition, dict) or set(definition) != {'title', 'body', 'completion_contract', 'parents'}:
+        raise ValueError('Native task definition fields differ')
+    for name in ('title', 'body', 'completion_contract'):
+        value = definition[name]
+        if value is not None and (not isinstance(value, str) or len(value) > 16000):
+            raise ValueError('Invalid native task definition ' + name)
+    parents = definition['parents']
+    if (not isinstance(parents, list) or len(parents) > 10000
+            or any(not isinstance(item, str) or not item for item in parents)
+            or parents != sorted(set(parents))):
+        raise ValueError('Native task prerequisites must be sorted unique identifiers')
+    if canonical_sha256(definition) != binding['task_definition_sha256']:
+        raise ValueError('Native task definition hash differs')
+    project_root = binding['project_root']
+    if not isinstance(project_root, str) or not project_root or len(project_root) > 4096:
+        raise ValueError('Native project root must be a path string')
+    project = Path(project_root).resolve(strict=True)
+    if str(project) != binding['project_root'] or not project.is_dir():
+        raise ValueError('Native project root must be canonical')
+    if not root.resolve(strict=True).is_relative_to(project):
+        raise ValueError('Workflow target is outside the bound project')
+    # Return independent bytes so a caller cannot change the accepted snapshot.
+    return json.loads(json.dumps(binding, ensure_ascii=False, allow_nan=False))
+
 OWNED = '''import hashlib, json, os, subprocess, sys
 from pathlib import Path
 config = json.loads(Path(sys.argv[1]).read_text())
@@ -89,8 +139,23 @@ def validate(request):
     return root
 
 
-def prepare(request, runtime=None):
+def prepare(request, runtime=None, *, binding=None):
     root = validate(request)
+    if binding is not None:
+        allowed = {'objective', 'cwd', 'action', 'verify', 'outputs', 'recovery', 'required_skills',
+                   'action_timeout_seconds', 'check_timeout_seconds'}
+        if set(request) - allowed:
+            raise ValueError('Native workflow request has unsupported fields')
+        skills = request.get('required_skills', [])
+        if not isinstance(skills, list) or any(not isinstance(item, str) for item in skills):
+            raise ValueError('Native required_skills must be a string array')
+        if request.get('recovery') is not None and set(request['recovery']) != {
+                'source_run_id', 'failure_class', 'changed_assumption', 'new_evidence',
+                'expected_observation', 'stop_condition'}:
+            raise ValueError('Native recovery request has unsupported fields')
+        binding = validate_binding(binding, root)
+        if canonical_sha256(request) != binding['request_sha256']:
+            raise ValueError('Native workflow request hash differs')
     budget = timeout_budget(request)
     task_id = 'step-' + uuid.uuid4().hex
     relative = Path('.pi-workflow') / task_id
@@ -111,6 +176,7 @@ def prepare(request, runtime=None):
         'plan.json': json.dumps({'objective': request['objective'], 'target': str(root),
                                 'outputs': request['outputs'], 'retry': 'no automatic replay',
                                 'recovery': request.get('recovery'),
+                                'binding': binding,
                                 'timeout_budget': budget,
                                 'authority': 'supplied predicate only'}, indent=2),
     }
@@ -131,6 +197,10 @@ def prepare(request, runtime=None):
                      'negative_control': {'argv': ['{python}', verifier, check, '--negative-control'],
                                           'files': [verifier, check], 'timeout_seconds': budget['verifier_timeout_seconds']}},
     }
+    if binding is not None:
+        # The existing supervisor pins this entire contract and plan before
+        # effects and rechecks them at acceptance. It owns the process trail.
+        spec['project_binding'] = binding
     specification = directory / 'task.json'
     specification.write_text(json.dumps(spec, indent=2) + '\n', encoding='ascii')
     return root, specification
@@ -154,18 +224,31 @@ def checked_runtime(runtime, runtime_sha, engine_sha):
     return runtime
 
 
-def execute(request, runtime, runtime_sha, engine_sha):
+def runtime_engine(runtime, runtime_sha, engine_sha):
+    """Load the exact already-reviewed supervisor, without a second verifier."""
     runtime = checked_runtime(runtime, runtime_sha, engine_sha)
-    root, spec = prepare(request, runtime)
-    sys.path.insert(0, str(runtime))
-    from harness.enforcement import run_task, verify_receipt
-    receipt = run_task(root, spec)
+    source = runtime / 'harness' / 'enforcement.py'
+    spec = importlib.util.spec_from_file_location('pi_workflow_bound_engine', source)
+    engine = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(engine)
+    return runtime, engine
+
+
+def execute(request, runtime, runtime_sha, engine_sha, *, binding=None):
+    runtime, engine = runtime_engine(runtime, runtime_sha, engine_sha)
+    root, spec = prepare(request, runtime, binding=binding)
+    binding = json.loads(spec.read_bytes()).get('project_binding')
+    receipt = engine.run_task(root, spec)
+    attribution = {} if binding is None else {
+        'binding': binding, 'binding_sha256': canonical_sha256(binding)}
     if receipt['status'] != 'accepted':
         return {'status': 'failed', 'run_id': receipt['run_id'], 'reason': receipt.get('reason'),
+                **attribution,
                 'timeout_budget': timeout_budget(request),
                 'authority': 'none', 'task_root': str(root), 'task_spec': str(spec)}
-    checked = verify_receipt(root, spec, spec.parent / 'receipt.json')
+    checked = engine.verify_receipt(root, spec, spec.parent / 'receipt.json')
     return {'status': 'supplied_predicate_passed', 'run_id': checked['run_id'],
+            **attribution,
             'timeout_budget': timeout_budget(request),
             'authority': 'tested', 'task_root': str(root), 'task_spec': str(spec),
             'receipt': str(spec.parent / 'receipt.json'),
@@ -205,8 +288,14 @@ if __name__ == '__main__':
             threading.Thread(target=watch_owner, daemon=True).start()
         else:
             request = json.load(sys.stdin)
+        binding = None
+        if '--native-workflow-request' in sys.argv[4:]:
+            if not isinstance(request, dict) or set(request) != {'request', 'binding'}:
+                raise ValueError('Native workflow envelope fields differ')
+            binding = request['binding']
+            request = request['request']
         try:
-            result = execute(request, runtime, runtime_sha, engine_sha)
+            result = execute(request, runtime, runtime_sha, engine_sha, binding=binding)
         finally:
             if '--interactive-owner' in sys.argv[4:]:
                 for pid in cleanup.owned_children(os.getpid()):
