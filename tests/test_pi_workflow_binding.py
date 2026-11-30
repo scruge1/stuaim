@@ -117,6 +117,52 @@ class PiWorkflowBindingTests(unittest.TestCase):
         self.assertEqual(self.finish(outcome)["closeout_sha256"], result["closeout_sha256"])
         self.assertEqual(len(list((self.root / ".enforcement/runs").iterdir())), 1)
 
+    def lifecycle(self, **changes):
+        return {"schema": "pi-workflow-lifecycle/v1", "baseline_sha256": "a" * 64,
+                "native_run_id": 1, "phase": "implementation", "implementation_run_id": None,
+                "criterion_revisions": {"exact-artifact": "b" * 64}, **changes}
+
+    def test_lifecycle_run_and_criteria_are_pinned_in_real_supervisor_evidence(self):
+        self.binding["lifecycle"] = self.lifecycle()
+        self.request["acceptance_criteria"] = ["exact-artifact"]
+        outcome = self.run_work()
+        self.assertEqual(outcome["binding"]["lifecycle"], self.lifecycle())
+        specification = Path(outcome["task_spec"])
+        original = specification.read_bytes()
+        contract = json.loads(original)
+        contract["project_binding"]["lifecycle"]["native_run_id"] = 2
+        specification.write_text(json.dumps(contract), encoding="utf-8")
+        with self.assertRaisesRegex(Exception, "contract hash"):
+            self.finish(outcome)
+        specification.write_bytes(original)
+        self.assertTrue(self.finish(outcome)["ok"])
+        self.assertEqual(len(list((self.root / ".enforcement/runs").iterdir())), 1)
+
+    def test_model_criterion_substitution_refuses_before_execution(self):
+        self.binding["lifecycle"] = self.lifecycle()
+        for criteria in ([], ["different-criterion"], ["exact-artifact", "exact-artifact"]):
+            self.request["acceptance_criteria"] = criteria
+            with self.subTest(criteria=criteria), self.assertRaisesRegex(ValueError, "criteria"):
+                self.run_work()
+        self.binding.pop("lifecycle")
+        self.request["acceptance_criteria"] = ["exact-artifact"]
+        with self.assertRaisesRegex(ValueError, "lifecycle binding"):
+            self.run_work()
+        with self.assertRaisesRegex(ValueError, "lifecycle binding"):
+            self.run_work(bound=False)
+        self.assertFalse((self.root / ".pi-workflow").exists())
+
+    def test_malformed_review_or_run_identity_refuses_before_execution(self):
+        self.request["acceptance_criteria"] = ["exact-artifact"]
+        for changes in ({"native_run_id": True}, {"native_run_id": 0},
+                        {"phase": "review"}, {"phase": "review", "implementation_run_id": 1},
+                        {"implementation_run_id": 2}, {"phase": "approved"},
+                        {"baseline_sha256": "forged"}, {"criterion_revisions": {"exact-artifact": "forged"}}):
+            self.binding["lifecycle"] = self.lifecycle(**changes)
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.run_work()
+        self.assertFalse((self.root / ".pi-workflow").exists())
+
     def test_sibling_task_or_card_cannot_consume_original_receipt(self):
         outcome = self.run_work()
         for change in ({"task_id": "sibling-task"}, {"card_id": "sibling-card"}):

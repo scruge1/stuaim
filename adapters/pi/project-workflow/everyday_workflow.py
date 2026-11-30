@@ -23,7 +23,7 @@ def validate_binding(binding, root):
     fields = {'schema', 'session_id', 'tool_call_id', 'tool_name', 'project_root',
               'project_id', 'board_id', 'task_id', 'card_id', 'task_definition',
               'task_definition_sha256', 'request_sha256'}
-    if set(binding) != fields or binding['schema'] != 'pi-workflow-binding/v1':
+    if not fields <= set(binding) <= fields | {'lifecycle'} or binding['schema'] != 'pi-workflow-binding/v1':
         raise ValueError('Native workflow binding fields differ')
     if binding['tool_name'] != 'workflow_step':
         raise ValueError('Native binding is not for workflow_step')
@@ -49,6 +49,34 @@ def validate_binding(binding, root):
         raise ValueError('Native task prerequisites must be sorted unique identifiers')
     if canonical_sha256(definition) != binding['task_definition_sha256']:
         raise ValueError('Native task definition hash differs')
+    if 'lifecycle' in binding:
+        lifecycle = binding['lifecycle']
+        if (not isinstance(lifecycle, dict) or set(lifecycle) != {
+                'schema', 'baseline_sha256', 'native_run_id', 'phase',
+                'implementation_run_id', 'criterion_revisions'}
+                or lifecycle['schema'] != 'pi-workflow-lifecycle/v1'):
+            raise ValueError('Native lifecycle binding fields differ')
+        if type(lifecycle['native_run_id']) is not int or lifecycle['native_run_id'] < 1:
+            raise ValueError('Native lifecycle run must be a positive integer')
+        implementation = lifecycle['implementation_run_id']
+        if lifecycle['phase'] == 'implementation':
+            if implementation is not None:
+                raise ValueError('Implementation phase cannot name a reviewer handoff')
+        elif lifecycle['phase'] == 'review':
+            if (type(implementation) is not int or implementation < 1
+                    or implementation == lifecycle['native_run_id']):
+                raise ValueError('Review must bind a distinct original implementation run')
+        else:
+            raise ValueError('Native lifecycle phase is invalid')
+        revisions = lifecycle['criterion_revisions']
+        if (not isinstance(revisions, dict) or len(revisions) > 20
+                or any(not isinstance(key, str) or not key.strip() or len(key) > 128
+                       for key in revisions)):
+            raise ValueError('Native lifecycle criteria must be a bounded revision map')
+        for value in [lifecycle['baseline_sha256'], *revisions.values()]:
+            if (not isinstance(value, str) or len(value) != 64
+                    or any(ch not in '0123456789abcdef' for ch in value)):
+                raise ValueError('Native lifecycle source or revision hash is invalid')
     project_root = binding['project_root']
     if not isinstance(project_root, str) or not project_root or len(project_root) > 4096:
         raise ValueError('Native project root must be a path string')
@@ -141,9 +169,11 @@ def validate(request):
 
 def prepare(request, runtime=None, *, binding=None):
     root = validate(request)
+    if binding is None and 'acceptance_criteria' in request:
+        raise ValueError('Acceptance criteria require a native lifecycle binding')
     if binding is not None:
         allowed = {'objective', 'cwd', 'action', 'verify', 'outputs', 'recovery', 'required_skills',
-                   'action_timeout_seconds', 'check_timeout_seconds'}
+                   'action_timeout_seconds', 'check_timeout_seconds', 'acceptance_criteria'}
         if set(request) - allowed:
             raise ValueError('Native workflow request has unsupported fields')
         skills = request.get('required_skills', [])
@@ -154,6 +184,15 @@ def prepare(request, runtime=None, *, binding=None):
                 'expected_observation', 'stop_condition'}:
             raise ValueError('Native recovery request has unsupported fields')
         binding = validate_binding(binding, root)
+        criteria = request.get('acceptance_criteria', [])
+        if (not isinstance(criteria, list) or len(criteria) > 20
+                or any(not isinstance(item, str) or not item.strip() for item in criteria)
+                or len(criteria) != len(set(criteria))):
+            raise ValueError('Acceptance criteria must be unique recorded criterion identifiers')
+        if 'acceptance_criteria' in request and 'lifecycle' not in binding:
+            raise ValueError('Acceptance criteria require a native lifecycle binding')
+        if 'lifecycle' in binding and set(criteria) != set(binding['lifecycle']['criterion_revisions']):
+            raise ValueError('Acceptance criteria differ from the native lifecycle binding')
         if canonical_sha256(request) != binding['request_sha256']:
             raise ValueError('Native workflow request hash differs')
     budget = timeout_budget(request)

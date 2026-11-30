@@ -236,8 +236,149 @@ async function parentLoss() {
     check('reopen-original-history-conserved', hash(manager.getSessionFile()) === historyHash && !fs.existsSync(path.join(project, 'must-not-run.txt')));
   } finally { await restored.abort(); restored.dispose(); }
 }
+async function lifecycleJourney() {
+  const participants = [], records = [];
+  const participant = async (original = false) => {
+    let current = session, journal = manager;
+    if (!original) {
+      const selectedSettings = sdk.SettingsManager.inMemory(settingsBody);
+      const selectedLoader = new sdk.DefaultResourceLoader({ cwd: project, agentDir, settingsManager: selectedSettings,
+        noThemes: true, disabledBuiltinExtensions: ['mcp', 'codemode', 'tool-search'] });
+      await selectedLoader.reload(); assert.deepEqual(selectedLoader.getExtensions().errors, []);
+      journal = sdk.SessionManager.create(project);
+      ({ session: current } = await sdk.createAgentSession({ cwd: project, agentDir, modelRuntime, model,
+        settingsManager: selectedSettings, resourceLoader: selectedLoader, sessionManager: journal, thinkingLevel: 'off' }));
+      await current.bindExtensions({ onError: error => errors.push(String(error)) });
+      participants.push(current);
+    }
+    let ordinal = 0;
+    const invoke = async (name, input, allowError = false) => {
+      const id = 'lifecycle-' + journal.getSessionId() + '-' + ++ordinal, runner = current.extensionRunner;
+      const refusal = await runner.emitToolCall({ type: 'tool_call', toolCallId: id, toolName: name, input });
+      if (refusal?.block) {
+        if (allowError) return { isError: true, blocked: refusal };
+        throw new Error(`${name}: ${refusal.reason}`);
+      }
+      const definition = runner.getAllRegisteredTools().find(item => item.definition.name === name);
+      const wrapped = definition ? sdk.wrapRegisteredTool(definition, runner) : sdk.createReadTool(project);
+      const raw = await wrapped.execute(id, input, new AbortController().signal);
+      const changed = await runner.emitToolResult({ type: 'tool_result', toolCallId: id, toolName: name, input, ...raw, isError: raw.isError === true });
+      const value = { ...raw, ...changed }; trace.push({ session_id: journal.getSessionId(), name, input, value });
+      if (!allowError) assert.ok(!value.isError, name + ': ' + JSON.stringify(value));
+      if (name === 'project_context') await runner.emitContext([{ role: 'toolResult', toolCallId: id, toolName: name,
+        content: value.content, details: value.details, isError: false, timestamp: Date.now() }]);
+      return value;
+    };
+    const routeExisting = async (text, task) => {
+      await current.extensionRunner.emitInput(text, undefined, 'interactive');
+      const pending = (await invoke('kanban_intake_status', {})).details.result.pending;
+      return invoke('kanban_intake_route', { source_id: pending.at(-1).id,
+        parts: [{ kind: task ? 'amend' : 'task', ...(task ? { task_id: task } : {}),
+          summary: text, execute: true }] });
+    };
+    const ready = async () => {
+      await invoke('agent_capabilities', {}); await invoke('system_tool_query', { terms: 'workflow lifecycle file outputs' });
+      await invoke('project_knowledge_query', { terms: 'lifecycle fixture original acceptance' });
+      await current.extensionRunner.emitToolResult({ type: 'tool_result', toolCallId: 'lifecycle-memory-' + journal.getSessionId(),
+        toolName: 'validated_memory_query', input: {}, content: [],
+        details: { schema: 'validated-memory-query/v1', results: [], reason: 'no_current_provenanced_result', fixture: true }, isError: false });
+      await invoke('read', { path: path.join(agentDir, 'skills/supervised-tasks/SKILL.md') });
+      for (let index = 0; index < 32; index++) {
+        const result = await invoke('project_context', { path: project });
+        if (!result.details.remaining_reads.length) return;
+      }
+      throw new Error('Lifecycle fixture context did not settle');
+    };
+    const step = async (label, text, observed, criteria = ['bytes']) => {
+      const output = label + '.txt';
+      const input = { objective: 'Retain and independently check ' + label, cwd: project,
+        action: [python, '-c', `from pathlib import Path;assert Path(${JSON.stringify(observed)}).read_text()==${JSON.stringify(text)};Path(${JSON.stringify(output)}).write_text(${JSON.stringify(text)})`],
+        verify: [python, '-c', `from pathlib import Path;raise SystemExit(0 if Path(${JSON.stringify(output)}).is_file() and Path(${JSON.stringify(output)}).read_text()==${JSON.stringify(text)} else 1)`],
+        outputs: [output], acceptance_criteria: criteria };
+      const result = await invoke('workflow_step', input), host = result.details.host;
+      const item = { receipt_path: host.receipt, receipt_sha256: hash(host.receipt), criteria };
+      records.push({ session_id: journal.getSessionId(), input, binding: host.binding, evidence: item });
+      return item;
+    };
+    return { session: current, manager: journal, invoke, ready, routeExisting, step };
+  };
+  try {
+    const implementer = await participant(true);
+    await implementer.invoke('project_admit', { project_root: project, initialize: true,
+      native_authority: 'Owner authorized this disposable model-free lifecycle qualification',
+      target: 'Original native lifecycle acceptance', why: 'Qualify unchanged task identity through independent native review' });
+    const original = await implementer.routeExisting('Produce exact fixture bytes and independently verify the original outcome.');
+    const card = original.details.result.bound[0].task_id, sourceId = original.details.result.source_id;
+    await implementer.invoke('kanban_select', { task_id: card });
+    const frozen = await implementer.invoke('kanban_lifecycle_bind', { task_id: card, source_id: sourceId,
+      goal: 'Produce the original fixture output and retain independent verification.',
+      criteria: [{ id: 'bytes', requirement: 'The final output equals the exact expected fixture text.' }],
+      reopen_trigger: 'Reopen if the original output or its evidence changes.' });
+    check('original-native-source-contract-bound', frozen.details.ok === true);
+    const first = (await implementer.invoke('kanban_move', { task_id: card, transition: 'claim' })).details.result;
+    await implementer.ready();
+    fs.writeFileSync(path.join(project, 'source-fixture.txt'), 'original checked bytes\n', { flag: 'wx' });
+    const firstProof = await implementer.step('implementation-first', 'original checked bytes\n', 'source-fixture.txt');
+    const before = (await implementer.invoke('kanban_show', { task_id: card })).details.result;
+    check('workflow-observation-is-original-run-bound', records[0].binding.lifecycle.native_run_id === first.task.current_run_id
+      && records[0].binding.lifecycle.phase === 'implementation'
+      && records[0].binding.session_id === implementer.manager.getSessionId());
+    await implementer.invoke('kanban_move', { task_id: card, transition: 'request_review', summary: 'Original supplied predicate passed.', evidence: [firstProof] });
+    check('implementation-handoff-is-native-review', (await implementer.invoke('kanban_show', { task_id: card })).details.result.task.status === 'review');
+    const self = await implementer.invoke('kanban_move', { task_id: card, transition: 'complete', evidence: [firstProof] }, true);
+    check('implementation-cannot-self-accept', self.isError === true);
+
+    const reviewer = await participant();
+    await reviewer.invoke('project_admit', { project_root: project });
+    await reviewer.routeExisting('Independently review this same original card and return specific changes if needed.', card);
+    await reviewer.invoke('kanban_select', { task_id: card });
+    const reviewRun = (await reviewer.invoke('kanban_move', { task_id: card, transition: 'claim_review' })).details.result;
+    check('independent-review-claims-new-native-run', reviewRun.task.current_run_id !== first.task.current_run_id
+      && reviewer.manager.getSessionId() !== implementer.manager.getSessionId());
+    await reviewer.invoke('kanban_move', { task_id: card, transition: 'request_changes', reason: 'Retain a second explicit output witness for the original criterion.' });
+    check('changes-return-same-card-to-original-implementation', (await reviewer.invoke('kanban_show', { task_id: card })).details.result.task.status === 'ready');
+
+    const second = (await implementer.invoke('kanban_move', { task_id: card, transition: 'claim' })).details.result;
+    const corrected = await implementer.step('implementation-corrected', 'original checked bytes\n', 'implementation-first.txt');
+    check('correction-has-new-original-task-run', second.task.id === card && second.task.current_run_id !== first.task.current_run_id);
+    await implementer.invoke('kanban_move', { task_id: card, transition: 'request_review', summary: 'The requested witness is retained for the original criterion.', evidence: [corrected] });
+
+    const approver = await participant();
+    await approver.invoke('project_admit', { project_root: project });
+    await approver.routeExisting('Independently verify the corrected original card and accept only the unchanged criterion with new evidence.', card);
+    await approver.invoke('kanban_select', { task_id: card });
+    await approver.invoke('kanban_move', { task_id: card, transition: 'claim_review' });
+    await approver.ready();
+    const independent = await approver.step('independent-review', 'original checked bytes\n', 'implementation-corrected.txt');
+    check('review-evidence-binds-separate-session-and-original-implementation', records.at(-1).binding.session_id !== implementer.manager.getSessionId()
+      && records.at(-1).binding.lifecycle.phase === 'review'
+      && records.at(-1).binding.lifecycle.implementation_run_id === second.task.current_run_id
+      && independent.receipt_sha256 !== corrected.receipt_sha256);
+    const accepted = (await approver.invoke('kanban_move', { task_id: card, transition: 'complete',
+      summary: 'Independent literal fixture verifier passed for the original criterion.', evidence: [independent] })).details.result;
+    check('same-original-card-reaches-native-done-after-separate-review', accepted.task.id === card && accepted.task.status === 'done');
+    check('frozen-goal-and-criteria-retained-across-changes', accepted.lifecycle.baseline_sha256 === before.lifecycle.baseline_sha256
+      && valueHash(accepted.lifecycle.baseline) === valueHash(before.lifecycle.baseline));
+    const observations = accepted.comments.filter(item => item.author.startsWith('pi-lifecycle:'))
+      .map(item => JSON.parse(item.body)).filter(item => item.kind === 'observation');
+    check('actual-native-observations-match-only-original-workflow-calls', observations.length === 3
+      && records.every(record => observations.filter(item => item.tool_call_id === record.binding.tool_call_id
+        && item.actor_session_id === record.binding.session_id).length === 1));
+    check('exactly-three-supervised-steps-without-action-replay', records.length === 3
+      && fs.readdirSync(path.join(project, '.pi-workflow'), { withFileTypes: true }).filter(item => item.isDirectory()).length === 3);
+    check('lifecycle-native-sdk-errors-empty', errors.length === 0);
+    check('lifecycle-journey-has-no-model-or-network-calls', payloads.length === 0);
+    write(path.join(evidence, 'lifecycle-journey.json'), { card, source_id: sourceId,
+      implementation_session: implementer.manager.getSessionId(), review_session: reviewer.manager.getSessionId(),
+      approval_session: approver.manager.getSessionId(), original: before, final: accepted, records, observations,
+      native_session_files: [implementer, reviewer, approver].map(item => item.manager.getSessionFile()),
+      scope: 'Actual Pi SDK hooks, distinct native sessions, Hermes866 claims/review/changes/completion and portable supervisor receipts. Scripted literal fixture predicates and explicit memory readiness; no semantic reviewer quality, model inference, installed-home or live-task adoption claim.' });
+  } finally { for (const current of participants) { await current.abort(); current.dispose(); } }
+}
 try {
-  if (options.case === 'projection') {
+  if (options.case === 'lifecycle') {
+    await lifecycleJourney();
+  } else if (options.case === 'projection') {
     assert.ok(options.prepared && options.session, 'Use a previously qualified ready owned fixture; no fresh initialization');
     const historyHash = hash(options.session);
     const text = 'SYNTHETIC_CHILD_LONG_READ_73 ' + 'public fixture text '.repeat(1200);
@@ -442,9 +583,17 @@ try {
 } finally {
   await session.abort(); session.dispose(); globalThis.fetch = originalFetch;
   write(path.join(evidence, options.case === 'projection' ? 'projection-native-receipt.json' : options.prepared ? 'parent-loss-child-receipt.json' : 'receipt.json'), { scope: 'Actual Pi1.4 native SDK and registered parent tools, actual Hermes/supervisor; synthetic SSE and explicit memory fixture. No real provider, managed CLI or child inference claim. Parent-loss proves only its recorded owned SDK/guard fixture; in-memory children cannot resume.', source, fixture,
+    runtime_manifest: { path: path.join(runtime, 'runtime-manifest.json'), sha256: hash(path.join(runtime, 'runtime-manifest.json')),
+      home_pinned_sha256: config.runtime_manifest_sha256 },
+    installed_source_sha256: Object.fromEntries(['adapters/pi/project-workflow/pi-kanban.ts',
+      'adapters/pi/project-workflow/everyday-workflow.ts', 'adapters/pi/project-workflow/everyday_workflow.py',
+      'adapters/pi/project-workflow/project_closeout.py', 'adapters/pi/project-workflow/pi_kanban.py',
+      ...(options.case === 'lifecycle' ? ['adapters/pi/project-workflow/project_lifecycle.py'] : [])]
+      .map(name => [name, hash(path.join(runtime, name))])),
     source_sha256: Object.fromEntries(['adapters/pi/project-workflow/managed-child.ts', 'adapters/pi/project-workflow/pi-kanban.ts',
       'adapters/pi/project-workflow/everyday-workflow.ts', 'adapters/pi/project-workflow/everyday_workflow.py',
       'adapters/pi/project-workflow/project_closeout.py', 'adapters/pi/project-workflow/pi_kanban.py',
+      ...(options.case === 'lifecycle' ? ['adapters/pi/project-workflow/project_lifecycle.py'] : []),
       'adapters/pi/intake/request-intake-138.ts'].map(name => [name, hash(path.join(source, name))])),
     checks, trace, payloads, elapsed_seconds: (Date.now() - started) / 1000, actual_network_requests: 0 });
   for (const name of Object.keys(process.env)) if (!(name in originalEnv)) delete process.env[name]; Object.assign(process.env, originalEnv);

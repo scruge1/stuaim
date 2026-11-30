@@ -88,6 +88,15 @@ test('cursor bounds reject invalid safe integers and missing comments are explic
  const failed=base('move');failed.ok=false;failed.error='unavailable '.repeat(10000);
  assert.equal(project(failed).result.acknowledged,undefined);assert.ok(length(project(failed))<=12288);
 });
+test('lifecycle navigation pages all current criteria without exposing original source text',()=>{
+ const raw=base();raw.result.lifecycle={status:'bound',baseline:{source:{text:'RETAINED OWNER SOURCE'}},baseline_sha256:'a'.repeat(64),native_run_id:7,phase:'review',implementation_run_id:3,actor_session_id:'reviewer',criterion_revisions:Object.fromEntries(Array.from({length:20},(_,i)=>['criterion-'+i,'b'.repeat(64)]))};
+ const original=JSON.stringify(raw);freeze(raw);let offset=0,ids=[];
+ while(true){const out=project(raw,{items_offset:offset});const life=out.result.lifecycle;assert.ok(length(out)<=12288);assert.equal(life.baseline_sha256,'a'.repeat(64));assert.equal(life.native_run_id,7);assert.equal(life.implementation_run_id,3);assert.equal(life.phase,'review');assert.ok(!JSON.stringify(out).includes('RETAINED OWNER SOURCE'));ids.push(...life.criteria.map(c=>c.id));if(life.next_offset===null)break;assert.ok(life.next_offset>offset);offset=life.next_offset;}
+ assert.deepEqual(ids,Object.keys(raw.result.lifecycle.criterion_revisions));assert.equal(JSON.stringify(raw),original);
+});
+test('lifecycle mutation replies remain bounded and retain held source history in host details',()=>{
+ for(const action of ['lifecycle_bind','lifecycle_change','lifecycle_move','lifecycle_observe']){const raw=base(action);raw.result.task.body='PRIVATE SOURCE'.repeat(10000);raw.result.lifecycle={status:'held',reason:'Changed original definition '.repeat(10000)};const original=JSON.stringify(raw);freeze(raw);const out=project(raw);assert.ok(length(out)<=12288);assert.equal(out.result.lifecycle.status,'held');assert.equal(out.result.acknowledged,true);assert.ok(!JSON.stringify(out).includes('PRIVATE SOURCE'));assert.equal(JSON.stringify(raw),original);}
+});
 test('task_field uses own top-level properties only without path or prototype traversal',()=>{
  const raw=base();raw.result.task.result={private:'retained'};
  for(const name of ['missing','result.private','__proto__','constructor','toString']){const out=project(raw,{task_field:name});assert.equal(out.result.field.not_found,true);}

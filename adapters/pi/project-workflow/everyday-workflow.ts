@@ -97,9 +97,11 @@ export default function (pi: ExtensionAPI) {
     return { outer_timeout_seconds: (action + 15) + 2 * (check + 15) + 60 };
   };
   const canonical = (value: any): string => {
-    if (value === null || typeof value !== 'object') return JSON.stringify(value);
-    if (Array.isArray(value)) return '[' + value.map(canonical).join(',') + ']';
-    return '{' + Object.keys(value).sort().map(key => JSON.stringify(key) + ':' + canonical(value[key])).join(',') + '}';
+    if (value === null || typeof value === 'string' || typeof value === 'boolean') return JSON.stringify(value);
+    if (typeof value === 'number' && Number.isFinite(value)) return JSON.stringify(value);
+    if (Array.isArray(value)) return '[' + Array.from(value, item => canonical(item)).join(',') + ']';
+    if (value && typeof value === 'object') return '{' + Object.keys(value).sort().map(key => JSON.stringify(key) + ':' + canonical(value[key])).join(',') + '}';
+    throw new Error('Workflow evidence must be finite JSON');
   };
   const workflowBinding = (id: string, params: any, ctx: any) => {
     const branch = ctx?.sessionManager?.getBranch?.();
@@ -123,6 +125,23 @@ export default function (pi: ExtensionAPI) {
         || selection?.boardAdmissionFailed
         || binding.request_sha256 !== createHash('sha256').update(canonical(params)).digest('hex'))
       throw new Error('Native operation input, session or original task changed before execution');
+    if (binding.lifecycle !== undefined) {
+      const life = binding.lifecycle, selected = params.acceptance_criteria ?? [];
+      if (!life || life.schema !== 'pi-workflow-lifecycle/v1'
+          || canonical(Object.keys(life).sort()) !== canonical(['schema', 'baseline_sha256', 'native_run_id', 'phase', 'implementation_run_id', 'criterion_revisions'].sort())
+          || !/^[a-f0-9]{64}$/.test(life.baseline_sha256 ?? '')
+          || !Number.isSafeInteger(life.native_run_id) || life.native_run_id < 1
+          || !['implementation', 'review'].includes(life.phase)
+          || (life.phase === 'implementation' ? life.implementation_run_id !== null
+            : !Number.isSafeInteger(life.implementation_run_id) || life.implementation_run_id < 1
+              || life.implementation_run_id === life.native_run_id)
+          || !Array.isArray(selected) || selected.length > 20 || new Set(selected).size !== selected.length
+          || selected.some((item: any) => typeof item !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(item))
+          || !life.criterion_revisions || typeof life.criterion_revisions !== 'object' || Array.isArray(life.criterion_revisions)
+          || canonical(Object.keys(life.criterion_revisions).sort()) !== canonical([...selected].sort())
+          || Object.values(life.criterion_revisions).some(value => typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)))
+        throw new Error('Native lifecycle binding does not match the declared acceptance criteria and original run');
+    } else if ('acceptance_criteria' in params) throw new Error('Acceptance criteria require a captured native lifecycle binding');
     return JSON.parse(JSON.stringify(binding));
   };
 
@@ -132,6 +151,9 @@ export default function (pi: ExtensionAPI) {
     parameters: Type.Object({ objective: Type.String(), cwd: Type.String(),
       action: Type.Array(Type.String()), verify: Type.Array(Type.String()),
       outputs: Type.Array(Type.String()),
+      acceptance_criteria: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 128 }), {
+        maxItems: 20, uniqueItems: true,
+        description: 'Lifecycle criterion IDs actually checked by this step. Omit or use [] for intermediate work. The host binds their current revisions and native run; this selection does not itself prove acceptance.' })),
       action_timeout_seconds: Type.Optional(Type.Integer({ minimum: 1, maximum: 86385,
         description: 'Declared action budget in seconds; default585. Choose for this operation, including related substeps. Host reserves15 more seconds within the core24h command limit.' })),
       check_timeout_seconds: Type.Optional(Type.Integer({ minimum: 1, maximum: 86385,
@@ -179,8 +201,10 @@ export default function (pi: ExtensionAPI) {
       let record: any;
       try { record = JSON.parse(result.out); }
       catch { record = { status: 'failed', authority: 'none', reason: result.error || 'Missing host result' }; }
-      const bound = binding === null || (canonical(record.binding) === canonical(binding)
-        && record.binding_sha256 === createHash('sha256').update(canonical(binding)).digest('hex'));
+      let bound = binding === null;
+      try { bound ||= canonical(record.binding) === canonical(binding)
+        && record.binding_sha256 === createHash('sha256').update(canonical(binding)).digest('hex'); }
+      catch { /* Malformed host identity is held while preserving its original result. */ }
       const ok = result.rc === 0 && record.status === 'supplied_predicate_passed' && !signal?.aborted && bound;
       if (!bound) record = { ...record, binding_error: 'Host result did not retain the original operation binding; inspect evidence, never replay the action' };
       return { content: [{ type: 'text', text: JSON.stringify(record) }], details: { ok, host: record }, isError: !ok };
