@@ -330,8 +330,10 @@ def scaffold(home, *, source=ROOT, profile="agent", base_url, model, name="Owner
     files = source_files(source)
     if "research" in PROFILES[profile]:
         required = ("harness/research_install.py", "harness/research_runtime.py",
+                    "harness/research_observation.py",
                     "harness/web_research.py", "harness/web_browser.py",
-                    "adapters/pi/research/research-tools.ts")
+                    "adapters/pi/research/research-tools.ts",
+                    "adapters/pi/research/mining-call-observer.ts")
         if any(not (source / item).is_file() for item in required):
             raise HomeError("The selected research profile requires the complete research runtime source.")
     templates = source / "harness/templates/agent-home"

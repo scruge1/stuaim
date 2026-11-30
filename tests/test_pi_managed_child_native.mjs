@@ -113,12 +113,12 @@ async function discover() {
 const request = name => ({ objective: 'Create only the declared child fixture output and check exact bytes', cwd: project,
   action: [python, '-c', `from pathlib import Path;Path(${JSON.stringify(name)}).write_text('child fixture accepted'+chr(10))`],
   verify: [python, '-c', `from pathlib import Path;raise SystemExit(0 if Path(${JSON.stringify(name)}).is_file() and Path(${JSON.stringify(name)}).read_text()=='child fixture accepted'+chr(10) else 1)`], outputs: [name] });
-function sse(payload, call) {
+function sse(payload, call, finishReason = 'stop') {
   const id = 'synthetic-' + (payload.tools.some(tool => tool.function.name === 'task_agent') ? 'parent-' : 'child-') + sequence + '-' + phase;
   const delta = call ? { role: 'assistant', tool_calls: [{ index: 0, id, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.args) } }] }
     : { role: 'assistant', content: 'Child fixture returned; parent must verify root outcome.' };
   return new Response([{ id, model: payload.model, choices: [{ index: 0, delta, finish_reason: null }] },
-    { id, model: payload.model, usage: { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 }, choices: [{ index: 0, delta: {}, finish_reason: call ? 'tool_calls' : 'stop' }] }]
+    { id, model: payload.model, usage: { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 }, choices: [{ index: 0, delta: {}, finish_reason: call ? 'tool_calls' : finishReason }] }]
     .map(value => 'data: ' + JSON.stringify(value) + '\n\n').join('') + 'data: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
 }
 globalThis.fetch = async (input, init) => {
@@ -136,6 +136,8 @@ globalThis.fetch = async (input, init) => {
   assert.ok(declared.includes('workflow_step') && declared.includes('read'));
   payloads.push({ scenario, phase, payload });
   if (onRequest) await onRequest();
+  // The real SDK can produce a text-bearing final that ended at its token limit.
+  if (scenario === 'length_final') { phase++; return sse(payload, undefined, 'length'); }
   let call;
   if (scenario === 'unknown' && phase === 0) call = { name: 'task_agent', args: { task: 'Forbidden recursion', timeout_seconds: 30 } };
   else if (phase === 0 && scenario === 'parent_loss') call = { name: 'workflow_step', args: lossRequest() };
@@ -324,6 +326,10 @@ try {
   check('child-text-not-captured-as-owner', manager.getBranch().filter(entry => entry.customType === 'pi-request-capture/v1').length === captures);
   const retained = latest('pi-managed-child-result/v1');
   check('parent-journal-retains-child-messages-tools-and-usage', retained.state === 'returned' && retained.calls.length === 2 && retained.messages.length === 3 && retained.messages.every(message => message.usage));
+  const observedRequests = payloads.filter(value => value.scenario === 'positive');
+  check('native-provider-scope-observed-before-send', retained.providerInputs.length === observedRequests.length
+    && retained.providerInputs.every((input, index) => input.matches_expected_child_scope === true
+      && input.payload_sha256 === createHash('sha256').update(JSON.stringify(observedRequests[index].payload)).digest('hex')));
   check('in-memory-child-no-disk-history', !retained.child_session || !fs.readdirSync(path.dirname(manager.getSessionFile())).some(name => name.includes(retained.child_session)));
   check('parent-native-journal-is-persistent', fs.existsSync(manager.getSessionFile()));
   check('no-duplicate-capture-or-memory-write', Object.entries(protectedBefore).every(([file, expected]) => hash(file) === expected));
@@ -336,6 +342,15 @@ try {
   const unknown = await child('unknown');
   check('recursive-tool-not-available', unknown.isError === true && latest('pi-managed-child-result/v1').toolResults.some(result => result.isError) && !unknown.details?.calls?.some(call => call.name === 'task_agent') && payloads.filter(value => value.scenario === 'unknown').every(value => !value.payload.tools.some(tool => tool.function.name === 'task_agent')));
   await route('Resume only the same declared synthetic child after inspecting the retained unknown-tool fixture outcome.', [{ kind: 'control', summary: 'Explicit fixture resume' }], 'resume');
+  const truncated = await child('length_final'), truncatedRecord = latest('pi-managed-child-result/v1');
+  const truncatedFinal = truncatedRecord.messages.at(-1);
+  check('native-length-final-with-text-held', truncated.isError === true && truncatedRecord.state === 'failed'
+    && truncatedFinal?.stopReason === 'length'
+    && truncatedFinal.content.some(item => item.type === 'text' && typeof item.text === 'string' && item.text.trim())
+    && truncatedRecord.providerInputs.length === 1 && truncatedRecord.providerInputs[0].matches_expected_child_scope === true);
+  check('native-length-final-no-tools-or-retry', truncatedRecord.calls.length === 0
+    && payloads.filter(value => value.scenario === 'length_final').length === 1);
+  await route('Resume only the original synthetic child after inspecting the retained incomplete final response.', [{ kind: 'control', summary: 'Explicit fixture resume after incomplete delivery' }], 'resume');
   for (const kind of ['model_drift', 'config_drift', 'input_drift', 'provider_override']) {
     const originalSettings = fs.readFileSync(settingsFile), originalHeaders = model.headers;
     onRequest = async () => {
@@ -358,7 +373,7 @@ try {
   await route('Resume only the original declared fixture after the retained abort control; no automatic replay.', [{ kind: 'control', summary: 'Explicit fixture resume for owned parent-loss qualification' }], 'resume');
   }
   }
-  if (options.case !== 'positive') {
+  if (!['positive', 'delivery'].includes(options.case)) {
   manager.appendMessage({ role: 'user', content: 'Controlled native lifetime fixture under the existing captured source. No new task or scope.', timestamp: Date.now() });
   session.refreshContext();
   await session.abort(); session.dispose();

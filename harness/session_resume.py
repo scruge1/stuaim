@@ -245,7 +245,10 @@ def unmanaged_owners(home, cwd, bucket, pi_package, *, continue_recent=False, pr
                 continue
             start = _process_start(directory)
             comm = (directory / "comm").read_text().strip()
-            if start is None or comm not in ("node", "nodejs", "pi", "pi-rpc"):
+            # Recent Node builds name the main thread "MainThread". This is
+            # only a candidate label; the live executable, CLI and scope below
+            # must still establish that this process owns the requested bucket.
+            if start is None or comm not in ("node", "nodejs", "MainThread", "pi", "pi-rpc"):
                 continue
             argv = [os.fsdecode(part) for part in _small(directory / "cmdline", 131072).split(b"\0") if part]
             index = _entry(argv)

@@ -170,6 +170,85 @@ class SessionLeaseTests(unittest.TestCase):
             self.assertIn(process.pid, [owner.pid for owner in caught.exception.owners])
             self.assertIsNone(process.poll())
 
+    def wait_main_thread(self, process):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and process.poll() is None:
+            if Path(f"/proc/{process.pid}/comm").read_text().strip() == "MainThread":
+                return
+            time.sleep(0.01)
+        self.fail("Owned fixture did not acquire its MainThread name")
+
+    @contextlib.contextmanager
+    def main_thread_node_owner(self, *, unrelated=False):
+        # Keep this synthetic script outside self.package: native subclasses
+        # point that package at the real installed Pi and must never modify it.
+        entry = (self.base / "unrelated-main-thread.js" if unrelated else
+                 self.base / "main-thread/@earendil-works/pi-coding-agent/dist/cli.js")
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        entry.write_text("require('node:fs').writeFileSync('/proc/self/comm','MainThread');setInterval(()=>{},1000);\n")
+        with self.node_owner(entry=entry) as process:
+            self.wait_main_thread(process)
+            yield process
+
+    def test_main_thread_node_owner_requires_live_executable_and_scope(self):
+        with self.main_thread_node_owner() as process:
+            self.assertIn(Path(os.readlink(f"/proc/{process.pid}/exe")).name, ("node", "nodejs"))
+            with mock.patch.object(resume.os, "kill") as send_signal:
+                with self.assertRaises(resume.SessionBusyError) as caught:
+                    self.acquire()
+                send_signal.assert_not_called()
+            self.assertIn(process.pid, [owner.pid for owner in caught.exception.owners])
+            self.assertIsNone(process.poll())
+
+    def test_main_thread_node_without_pi_entry_does_not_claim_bucket(self):
+        with self.main_thread_node_owner(unrelated=True) as process:
+            with self.acquire():
+                pass
+            self.assertIsNone(process.poll())
+
+    def test_main_thread_with_pi_arguments_but_foreign_executable_does_not_claim_bucket(self):
+        entry = self.base / "non-node/@earendil-works/pi-coding-agent/dist/cli.js"
+        entry.parent.mkdir(parents=True)
+        entry.write_text("from pathlib import Path\nimport time\nPath('/proc/self/comm').write_text('MainThread')\ntime.sleep(30)\n")
+        env = {key: os.environ[key] for key in ("HOME", "PATH", "LANG") if key in os.environ}
+        env["PI_CODING_AGENT_DIR"] = str(self.home / "agent")
+        process = subprocess.Popen([sys.executable, str(entry)], cwd=self.project, env=env,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        try:
+            self.wait_main_thread(process)
+            self.assertNotIn(Path(os.readlink(f"/proc/{process.pid}/exe")).name, ("node", "nodejs"))
+            with mock.patch.object(resume.os, "kill") as send_signal:
+                with self.acquire():
+                    pass
+                send_signal.assert_not_called()
+            self.assertIsNone(process.poll())
+        finally:
+            if process.poll() is None:
+                process.terminate()
+            process.communicate(timeout=5)
+
+    def test_main_thread_unavailable_executable_cannot_establish_ownership(self):
+        with self.main_thread_node_owner() as process:
+            executable = Path(f"/proc/{process.pid}/exe")
+            readlink = os.readlink
+            for error in (FileNotFoundError("disappeared"), PermissionError("denied")):
+                with self.subTest(error=type(error).__name__):
+                    def inspect(path, *args, **kwargs):
+                        if Path(path) == executable:
+                            raise error
+                        return readlink(path, *args, **kwargs)
+
+                    with mock.patch.object(resume.os, "readlink", side_effect=inspect), \
+                         mock.patch.object(resume.os, "kill") as send_signal:
+                        if isinstance(error, PermissionError):
+                            with self.assertRaisesRegex(resume.SessionResumeError, "Cannot inspect"):
+                                self.acquire()
+                        else:
+                            with self.acquire():
+                                pass
+                        send_signal.assert_not_called()
+                    self.assertIsNone(process.poll())
+
     def test_foreign_home_project_and_non_pi_node_do_not_claim_bucket(self):
         other, _ = self.make_project("foreign project", "fixture-foreign")
         other_agent = self.base / "foreign-agent"

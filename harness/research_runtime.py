@@ -164,6 +164,10 @@ def without_bodies(value):
 
 def text_view(record, view):
     payload, action = record["payload"], record["action"]
+    if action in {"mine_call", "mine_execution"}:
+        from harness import research_observation
+        require(view in {"text", "metadata"}, "This call observation has no browser view")
+        return wire(research_observation.metadata(record)).decode(), "sdk_call_observation_metadata_only"
     if view == "metadata":
         return wire(without_bodies(record)).decode(), "provenance_metadata"
     if view in ("tables", "links", "headings"):
@@ -215,10 +219,14 @@ def projection(record, artifact_id, *, view="text", offset=0, limit=8192, cached
                     attempted_shards=payload["attempted_shards"], analysed_shards=payload["analysed_shards"],
                     expected_shards=payload["expected_shards"], analysed_rate=payload["analysed_rate"],
                     claim_count=len(payload["claims"]), failure_count=len(payload["failure_ledger"]))
+        provenance = payload.get("execution_provenance")
+        base.update(execution_observation=provenance["scope"] if provenance else "historical_unobserved",
+                    observed_coverage_complete=bool(provenance and provenance["coverage_complete"]))
     if record["action"] == "consensus":
         base.update(run_identity_sha256=payload["run_identity_sha256"], complete=payload["complete"],
                     coverage_complete=payload["coverage_complete"], consensus_established=False, cluster_count=len(payload["clusters"]),
                     input_claims=payload["input_claims"], input_count=len(payload["inputs"]))
+        base["observed_coverage_complete"] = payload.get("observed_coverage_complete", False)
         if "requested_coverage" in payload:
             base.update(requested_count=len(payload["requested_coverage"]["requests"]),
                         research_plan_id=payload["requested_coverage"]["research_plan_id"],
@@ -258,6 +266,9 @@ class ResearchRuntime:
             data = file.read_bytes()
             total += len(data)
             require(total <= 64 * 1024 * 1024 and len(seen) <= 2000 and digest(data) == item["sha256"], "Agent runtime source drift")
+        require({"harness/research_observation.py", "adapters/pi/research/research-tools.ts",
+                 "adapters/pi/research/mining-call-observer.ts"} <= seen,
+                "Mining observation source is missing from the runtime manifest")
         require(Path(__file__).resolve() == self.runtime / "harness/research_runtime.py", "Use the research helper installed in this home")
         sys.path.insert(0, str(self.runtime))
         native_home = importlib.import_module("harness.home")
@@ -316,7 +327,7 @@ class ResearchRuntime:
 
         if isinstance(request, dict) and request.get("action") in {"plan", "retrieval_plan"}:
             return self.planning(request)
-        if isinstance(request, dict) and request.get("action") in {"mine_prepare", "mine_finish"}:
+        if isinstance(request, dict) and request.get("action") in {"mine_prepare", "mine_observe", "mine_finish"}:
             return self.mining(request)
         if isinstance(request, dict) and request.get("action") == "consensus":
             return self.consensus(request)
@@ -488,12 +499,15 @@ class ResearchRuntime:
 
     def mining(self, request):
         from harness import research_mining as mining
+        from harness import research_observation as observations
         common = {"action", "selection", "session_id", "model_binding"}
         prepare_fields = {"query", "extraction_schema", "artifact_ids", "recall_bias", "resume_artifact_id", "mine_timeout_seconds",
                           "research_plan_id", "retrieval_plan_id"}
-        finish_fields = {"plan_artifact_id", "responses", "cancelled", "timed_out"}
+        finish_fields = {"plan_artifact_id", "call_artifact_ids", "cancelled", "timed_out"}
+        observe_fields = {"plan_artifact_id", "observation"}
         preparing = request["action"] == "mine_prepare"
-        require(not set(request) - common - (prepare_fields if preparing else finish_fields), "Unexpected mining request fields")
+        observing = request["action"] == "mine_observe"
+        require(not set(request) - common - (prepare_fields if preparing else observe_fields if observing else finish_fields), "Unexpected mining request fields")
         model = self.mining_model(request.get("model_binding"))
         binding, identity, before = self.selection(request)
         state = Path(identity["state_root"])
@@ -506,12 +520,17 @@ class ResearchRuntime:
                 prior = store.get(resume)
                 require(prior["action"] == "mine" and prior["payload"].get("complete") is True
                         and prior["payload"].get("ok") is True and prior["payload"].get("status") == "ok"
-                        and prior["payload"].get("run_identity_sha256") == plan["run_identity_sha256"],
+                        and prior["payload"].get("run_identity_sha256") == plan["run_identity_sha256"]
+                        and "execution_provenance" in prior["payload"],
                         "Only a successful unchanged mining result can mark these sources seen")
+                from harness.research_consensus import validate_mine
+                validate_mine(store, resume, before)
                 return {"schema": "research-mine-plan/v1", "ok": True, "authority": AUTHORITY,
                         "cached_result": projection(prior, resume, cached=True)}
-            payload = {"ok": True, "status": "prepared", **plan}
+            payload = {"ok": True, "status": "prepared", **plan,
+                       "execution_binding": observations.new_binding(request.get("session_id"))}
             record = {"schema": "project-research-artifact/v1", "project": binding, "identity_sha256": before,
+                      "session_id": request["session_id"],
                       "action": "mine_plan", "authority": AUTHORITY, "payload": payload}
         else:
             record = store.get(request.get("plan_artifact_id"))
@@ -525,21 +544,39 @@ class ResearchRuntime:
                                       **({k: spec["research_binding"][k] for k in ("research_plan_id", "retrieval_plan_id")}
                                          | {"identity_sha256": before} if "research_binding" in spec else {})},
                                      store, model, text_view, wire, digest)
-            require(rebuilt["run_identity_sha256"] == plan["run_identity_sha256"], "Mining source/prompt/schema/model identity changed")
-            require(type(request.get("cancelled", False)) is bool and type(request.get("timed_out", False)) is bool, "Invalid mining cancellation state")
-            payload = mining.finish(rebuilt, request.get("responses"), cancelled=request.get("cancelled", False),
-                                    timed_out=request.get("timed_out", False))
-            payload["plan_artifact_id"] = request["plan_artifact_id"]
-            record = {"schema": "project-research-artifact/v1", "project": binding, "identity_sha256": before,
-                      "session_id": str(request.get("session_id", ""))[:256], "action": "mine", "authority": AUTHORITY,
-                      "observed_at": datetime.now(timezone.utc).isoformat(), "payload": payload}
+            require(all(plan.get(key) == value for key, value in rebuilt.items()), "Mining source/prompt/schema/model identity changed")
+            observations.validate_binding(record, request.get("session_id"))
+            # The per-call and final owner records use the same immutable store.
+            # Their body fields are private helper inputs, absent from the model
+            # tool schema; this is not a defence against a same-user process.
+            plan_record, plan_id = record, request["plan_artifact_id"]
+            envelope = {"schema": "project-research-artifact/v1", "project": binding, "identity_sha256": before,
+                        "session_id": request["session_id"], "authority": AUTHORITY}
+            if observing:
+                payload = observations.call_payload(plan_record, plan_id, request.get("observation"))
+                record = {**envelope, "action": "mine_call", "payload": payload}
+            else:
+                call_ids = request.get("call_artifact_ids")
+                observations.call_records(store, plan_record, plan_id, call_ids)
+                settlement = {**envelope, "action": "mine_execution", "payload": observations.execution_payload(
+                    plan_record, plan_id, call_ids, request.get("cancelled", False), request.get("timed_out", False))}
+                require(digest((Path(binding["canonical_root"]) / ".icm/project.json").read_bytes()) == before,
+                        "Project identity changed during mining; execution was not published")
+                execution_id = store.put(settlement)
+                payload = observations.rederive_result(store, plan_record, plan_id, execution_id)
+                record = {**envelope, "action": "mine", "observed_at": datetime.now(timezone.utc).isoformat(), "payload": payload}
         require(digest((Path(binding["canonical_root"]) / ".icm/project.json").read_bytes()) == before,
                 "Project identity changed during mining; result was not published")
         key = store.put(record)
         if preparing:
             return {"schema": "research-mine-plan/v1", "ok": True, "authority": AUTHORITY,
-                    "plan_artifact_id": key, **plan,
+                    "plan_artifact_id": key, **plan, "execution_binding": payload["execution_binding"],
                     "sources": [{k: v for k, v in source.items() if k != "text"} for source in plan["sources"]]}
+        if observing:
+            return {"schema": "research-result/v1", "ok": True, "authority": AUTHORITY,
+                    "action": "mine_observe", "status": "recorded", "source_status": payload["derived"]["status"],
+                    "artifact_id": key, "artifact_sha256": key[7:], "project_id": binding["project_id"],
+                    "scope": observations.SCOPE, "reason": payload["derived"]["reason"]}
         return projection(record, key)
 
     def consensus(self, request):

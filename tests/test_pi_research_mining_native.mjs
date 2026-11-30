@@ -5,6 +5,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { createRequire } from 'node:module';
 
 const options = {};
 for (let i = 2; i < process.argv.length; i += 2) {
@@ -79,11 +80,13 @@ Object.assign(process.env, py(`import json;from pathlib import Path;from harness
 Object.assign(process.env, py(`import json,hashlib;from pathlib import Path;from harness import home_entry
 h=Path(sys.argv[1]);p=str(h/'envs/research/bin/python');c=home_entry.guarded_command(h,[p,'-I','-B',str(h/'runtime/harness/research_runtime.py'),'--home',str(h)],python=p);raw=json.dumps(c);print(json.dumps({'PI_WEB_RESEARCH_COMMAND':raw,'PI_WEB_RESEARCH_COMMAND_SHA256':hashlib.sha256(raw.encode()).hexdigest()}))`, [home]));
 const definition = { id: 'synthetic-miner', name: 'Synthetic miner', input: ['text'], reasoning: true,
-  contextWindow: 32768, maxTokens: 4096, compat: { thinkingFormat: 'qwen-chat-template', supportsReasoningEffort: true },
+  contextWindow: 32768, maxTokens: 4096, compat: { thinkingFormat: 'qwen-chat-template', supportsReasoningEffort: true,
+    supportsFinishReason: false },
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
 write(path.join(agentDir, 'models.json'), { providers: { local: { baseUrl: 'http://127.0.0.1:1/v1',
   api: 'openai-completions', apiKey: 'local', models: [definition] } } });
-let mode = 'valid', hook = () => {};
+let mode = 'valid', hook = () => {}, retryRemaining = 0;
+const CAPTURE_PADDING_EVENTS = 7000;
 const providerCalls = [], oldFetch = globalThis.fetch;
 // The final native wire request receives an owned in-memory response. This
 // fetch trap never delegates to a network transport or starts inference.
@@ -97,12 +100,23 @@ globalThis.fetch = async (input, init) => {
     if (request.signal.aborted) abort();
   });
   if (mode === 'transport') throw new Error('synthetic unavailable');
+  if (mode === 'retry' && retryRemaining > 0) {
+    retryRemaining--;
+    return new Response(JSON.stringify({ error: { message: 'Synthetic temporary unavailability', type: 'server_error' } }),
+      { status: 503, headers: { 'content-type': 'application/json', 'retry-after': '1' } });
+  }
   const claim = { field: 'count', claim: 'There are seven trees.', relevance: 3, confidence: 0.9,
     evidence_span: mode === 'quote' ? 'invented source quote' : 'The orchard has seven trees.' };
   const content = mode === 'malformed' ? '{}' : mode === 'empty' ? '{"claims":[]}' : JSON.stringify({ claims: [claim] });
+  const reportedModel = mode === 'reported_alias' ? 'stable-reported-alias' : 'synthetic-miner';
+  const choiceIndex = mode === 'choice_mismatch' ? 1 : 0;
   const chunks = [
-    { id: 'synthetic-response', model: 'synthetic-miner', choices: [{ index: 0, delta: { role: 'assistant', content }, finish_reason: null }] },
-    { id: 'synthetic-response', model: 'synthetic-miner', choices: [{ index: 0, delta: {}, finish_reason: mode === 'length' ? 'length' : 'stop' }] },
+    { id: 'synthetic-response', model: reportedModel, choices: [{ index: choiceIndex,
+      delta: { role: 'assistant', content, ...(mode === 'empty_tools' ? { tool_calls: null, function_call: null } : {}) }, finish_reason: null }] },
+    ...(mode === 'capture_limit' ? Array.from({ length: CAPTURE_PADDING_EVENTS }, () => ({ id: 'synthetic-response', model: reportedModel, choices: [] })) : []),
+    ...(mode === 'truncated' ? [] : [{ id: 'synthetic-response', model: mode === 'model_mismatch' ? 'conflicting-reported-model' : reportedModel,
+      choices: [{ index: choiceIndex, delta: mode === 'empty_tools' ? { tool_calls: [] } : {},
+        finish_reason: mode === 'length' ? 'length' : mode === 'empty_tools' ? 'end' : 'stop' }] }]),
   ];
   return new Response(chunks.map(x => 'data: ' + JSON.stringify(x) + '\n\n').join('') + 'data: [DONE]\n\n',
     { headers: { 'content-type': 'text/event-stream' } });
@@ -120,7 +134,7 @@ const modelRuntime = await sdk.ModelRuntime.create({ credentials, modelsStore, m
 const model = (await modelRuntime.getAvailable('local')).find(m => m.id === definition.id); assert.ok(model);
 const { session } = await sdk.createAgentSession({ cwd: project, agentDir, resourceLoader: loader, settingsManager: settings,
   sessionManager, modelRuntime, thinkingLevel: 'off', model });
-const errors = [], checks = [], trace = [];
+const errors = [], checks = [], trace = [], sdkComponentControls = [];
 await session.bindExtensions({ onError: error => errors.push(error) });
 let sequence = 0;
 const select = identity => sessionManager.appendCustomEntry('pi-kanban-selection/v1', { project: { root: identity.canonical_root, projectId: identity.project_id, boardId: identity.board_id }, task: null, boardAdmissionFailed: false });
@@ -139,7 +153,67 @@ async function tool(input, signal = new AbortController().signal) {
   trace.push({ input, result }); return result;
 }
 const input = { action: 'mine', artifact_ids: [seeded.artifact_id], query: 'How many trees?', extraction_schema: ['count'], timeout: 30 };
+const artifact = id => py(`import json;from harness import research_runtime as r
+i=json.loads(sys.argv[1]);p={k:i[k] for k in ('project_id','board_id','canonical_root')}
+print(json.dumps(r.ArtifactStore(i['state_root'],p).get(sys.argv[2])))`, [JSON.stringify(identities[0]), id]);
+const observedCalls = mine => mine.payload.execution_provenance.call_artifact_ids.map(artifact);
 try {
+  // Direct observer checks complement, but do not replace, the registered-tool
+  // path below. Delegation must preserve the SDK's exact transport semantics.
+  const require = createRequire(path.join(piPackage, 'package.json'));
+  const { createJiti } = require('jiti');
+  const jiti = createJiti(path.join(piPackage, 'package.json'));
+  const { createMiningCallObserver, MAX_MINING_OBSERVATION_BYTES } = await jiti.import(path.join(runtime, 'adapters/pi/research/mining-call-observer.ts'));
+  // The projected empty events alone must exceed the entire observation limit;
+  // stay below the event-count bound so this probes retained bytes specifically.
+  const projectedPaddingBytes = Buffer.byteLength(JSON.stringify({ id: 'synthetic-response', model: definition.id, choices: [] }));
+  assert.ok(projectedPaddingBytes * CAPTURE_PADDING_EVENTS > MAX_MINING_OBSERVATION_BYTES);
+  const secret = 'SYNTHETIC_CREDENTIAL_CANARY_6349';
+  const originalResponse = new Response('unconsumed provider body', { headers: {
+    'content-type': 'text/event-stream; private=' + secret, 'set-cookie': secret, authorization: secret,
+  } });
+  const originalInput = `https://user:${secret}@example.org/v1/chat/completions?api_key=${secret}`;
+  const originalInit = { method: 'POST', body: '{}', headers: { authorization: secret, cookie: secret }, signal: new AbortController().signal };
+  let delegated = 0;
+  const transparent = createMiningCallObserver(0, 0, async (receivedInput, receivedInit) => {
+    delegated++; assert.equal(receivedInput, originalInput); assert.equal(receivedInit, originalInit); return originalResponse;
+  });
+  const effectivePayload = { model: definition.id, stream: true, messages: [{ role: 'user', content: 'Intentional prompt retained' }], api_key: secret };
+  assert.equal(transparent.options.onPayload(effectivePayload), undefined);
+  assert.equal(await transparent.options.fetch(originalInput, originalInit), originalResponse);
+  assert.equal(delegated, 1); assert.equal(originalResponse.bodyUsed, false);
+  transparent.options.onProviderStreamEvent({ id: 'safe-id', model: definition.id,
+    choices: [{ index: 0, delta: { content: 'safe answer' }, finish_reason: 'stop' }], error: secret });
+  const safeResult = { provider: 'local', model: definition.id, api: 'openai-completions', stopReason: 'stop',
+    content: [{ type: 'text', text: 'safe answer' }, { type: 'thinking', thinking: secret }], errorMessage: secret, diagnostics: [secret] };
+  const savedObservation = transparent.seal('returned', safeResult);
+  assert.equal(savedObservation.attempts[0].route, 'https://example.org/v1/chat/completions');
+  assert.equal(savedObservation.attempts[0].content_type, 'text/event-stream');
+  assert.equal(savedObservation.capture_limited, true, 'Unsupported effective payload is retained as incomplete evidence');
+  assert.equal(savedObservation.payloads[0].omitted_fields, 1);
+  assert.equal(JSON.stringify(savedObservation).includes(secret), false);
+  assert.ok(JSON.stringify(savedObservation).includes('Intentional prompt retained'));
+  checks.push('observer-same-fetch-args-signal-and-response-body-untouched', 'observer-secret-safe-projection-unsupported-payload-incomplete');
+
+  let settleFetch;
+  const late = createMiningCallObserver(0, 0, () => new Promise(resolve => { settleFetch = resolve; }));
+  const pending = late.options.fetch('https://example.org/v1/chat/completions', { method: 'POST' });
+  const cancelledSnapshot = late.seal('cancelled');
+  const sealedBytes = JSON.stringify(cancelledSnapshot);
+  assert.equal(cancelledSnapshot.attempts[0].outcome, 'pending');
+  settleFetch(originalResponse); assert.equal(await pending, originalResponse);
+  late.options.onPayload(effectivePayload);
+  late.options.onProviderStreamEvent({ id: 'late', model: definition.id, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] });
+  assert.equal(JSON.stringify(cancelledSnapshot), sealedBytes);
+  assert.throws(() => late.seal('returned', safeResult), /already sealed/);
+  checks.push('observer-cancellation-seals-once-late-response-and-events-cannot-mutate');
+  const tooManyChoices = createMiningCallObserver(0, 0);
+  tooManyChoices.options.onProviderStreamEvent({ choices: new Array(1000000) });
+  const bounded = tooManyChoices.seal('returned', safeResult);
+  assert.equal(bounded.capture_limited, true); assert.deepEqual(bounded.provider_events, []);
+  assert.ok(Buffer.byteLength(JSON.stringify(bounded)) <= MAX_MINING_OBSERVATION_BYTES);
+  checks.push('observer-rejects-overlarge-choice-vector-before-copying');
+
   assert.equal((await tool(input)).isError, true); checks.push('unselected-refused');
   select(identities[0]);
   let result = await tool(input);
@@ -152,6 +226,39 @@ try {
   assert.equal(body.temperature, 0.1); assert.equal(body.chat_template_kwargs.enable_thinking, false);
   assert.ok(JSON.stringify(body.messages).includes('The orchard has seven trees.'));
   assert.ok(!body.tools?.length); checks.push('actual-native-model-registry-auth-serializer-source-prompt-thinking-off-no-tools');
+  const successfulRecord = artifact(successful), successfulCalls = observedCalls(successfulRecord);
+  assert.equal(successfulCalls.length, 1);
+  const call = successfulCalls[0];
+  assert.equal(call.action, 'mine_call');
+  assert.equal(call.payload.observation.scope, 'sdk_call_observation');
+  assert.equal(call.payload.observation.capture_limited, false);
+  assert.equal(call.payload.observation.attempts.length, 1);
+  assert.equal(call.payload.observation.attempts[0].outcome, 'response');
+  assert.deepEqual(JSON.parse(call.payload.observation.payloads[0].payload_json), body);
+  assert.equal(call.payload.observation.result.model, definition.id);
+  assert.ok(call.payload.observation.provider_events.some(event => event.choices.some(choice => choice.index === 0 && choice.finish_reason === 'stop')));
+  assert.ok(Buffer.byteLength(JSON.stringify(call.payload.observation)) <= MAX_MINING_OBSERVATION_BYTES);
+  assert.equal(call.payload.derived.status, 'ok');
+  checks.push('actual-call-owner-observation-admitted-and-finish-joined-by-artifact-reference');
+  const beforeConsumer = providerCalls.length;
+  const consumed = await tool({ action: 'consensus', artifact_ids: [successful] });
+  assert.equal(consumed.isError, false, JSON.stringify(consumed));
+  assert.equal(consumed.details.observed_coverage_complete, true);
+  assert.equal(consumed.details.consensus_established, false);
+  // Copy the actual owner result into explicitly adverse fixture artifacts.
+  // Keep its valid source quote while changing its claim; separately remove
+  // provenance. The ordinary consumer must rederive, not trust either record.
+  const altered = py(`import copy,json;from harness import research_runtime as r
+i=json.loads(sys.argv[1]);p={k:i[k] for k in ('project_id','board_id','canonical_root')};s=r.ArtifactStore(i['state_root'],p)
+v=s.get(sys.argv[2]);claim=copy.deepcopy(v);claim['payload']['claims'][0]['claim']='There are seventy trees.'
+stripped=copy.deepcopy(v);stripped['payload'].pop('execution_provenance')
+print(json.dumps({'changed_claim':s.put(claim),'stripped_provenance':s.put(stripped)}))`, [JSON.stringify(identities[0]), successful]);
+  for (const [mutation, id] of Object.entries(altered)) {
+    const rejected = await tool({ action: 'consensus', artifact_ids: [id] });
+    assert.equal(rejected.isError, true, mutation + ': ' + JSON.stringify(rejected));
+  }
+  assert.equal(providerCalls.length, beforeConsumer, 'Consumer validation must not schedule inference');
+  checks.push('actual-owner-to-registered-consensus-observed-coverage', 'actual-consumer-rejects-changed-claim-and-stripped-provenance');
   const callsBeforeResume = providerCalls.length;
   result = await tool({ ...input, resume_artifact_id: successful });
   assert.equal(result.isError, false); assert.equal(result.details.artifact_id, successful);
@@ -159,10 +266,64 @@ try {
   result = await tool({ action: 'read', artifact_id: successful, limit: 8192 });
   assert.match(result.details.text, /evidence_start/); assert.match(result.details.text, /source_text_sha256/);
   assert.match(result.details.text, /synthetic-miner/); checks.push('cached-mining-provenance-offsets-actual-model');
-  for (const failure of ['empty', 'malformed', 'quote', 'length', 'transport']) {
+  mode = 'reported_alias';
+  result = await tool(input);
+  assert.equal(result.isError, false, JSON.stringify(result));
+  const alias = observedCalls(artifact(result.details.artifact_id))[0].payload;
+  assert.equal(alias.observation.result.model, definition.id);
+  assert.equal(alias.observation.result.responseModel, 'stable-reported-alias');
+  assert.deepEqual(alias.derived.provider_reported_models, ['stable-reported-alias']);
+  assert.equal(alias.derived.model_identity_authority, 'requested_route_and_provider_report_only');
+  checks.push('stable-provider-alias-preserved-separately-from-requested-model');
+  mode = 'empty_tools';
+  result = await tool(input);
+  assert.equal(result.isError, false, JSON.stringify(result));
+  const emptyTools = observedCalls(artifact(result.details.artifact_id))[0].payload.observation;
+  assert.ok(emptyTools.provider_events.flatMap(event => event.choices).every(choice => choice.tool_calls === false));
+  assert.ok(emptyTools.provider_events.flatMap(event => event.choices).some(choice => choice.finish_reason === 'end'));
+  checks.push('supported-end-terminal-and-null-empty-tool-fields-remain-ordinary-text');
+  mode = 'retry'; retryRemaining = 1;
+  const beforeNoRetry = providerCalls.length;
+  result = await tool(input);
+  assert.equal(result.isError, true, JSON.stringify(result));
+  assert.equal(providerCalls.length, beforeNoRetry + 1);
+  assert.deepEqual(observedCalls(artifact(result.details.artifact_id))[0].payload.observation.attempts.map(attempt => attempt.status), [503]);
+  checks.push('registered-owner-retains-existing-zero-retry-policy-after503');
+  // Pi1.4 defaults to zero retries. Exercise its supported optional retry path
+  // directly, without changing the registered tool's options or claiming this
+  // component observation passed the owner/admission path.
+  mode = 'retry'; retryRemaining = 1;
+  const beforeRetry = providerCalls.length;
+  const retryObserver = createMiningCallObserver(0, 0);
+  const retryResult = await modelRuntime.streamSimple(model, {
+    systemPrompt: 'Synthetic SDK retry observation only.',
+    messages: [{ role: 'user', content: 'Return a synthetic text response.', timestamp: Date.now() }],
+  }, { reasoning: 'off', temperature: 0.1, maxTokens: 1000, signal: new AbortController().signal,
+    maxRetries: 1, ...retryObserver.options }).result();
+  assert.equal(retryResult.stopReason, 'stop');
+  assert.equal(providerCalls.length, beforeRetry + 2);
+  const retried = retryObserver.seal('returned', retryResult);
+  assert.deepEqual(retried.attempts.map(attempt => attempt.status), [503, 200]);
+  assert.equal(retried.payloads.length, 1);
+  sdkComponentControls.push({ scope: 'Direct real SDK/observer only; fixture explicitly sets maxRetries:1. Registered owner remains at its unchanged zero-retry default; no admission or terminal-to-attempt attribution claim.', observation: retried });
+  checks.push('direct-sdk-explicit-fixture-retry-retains-two-attempts-no-production-policy-change');
+  for (const failure of ['empty', 'malformed', 'quote', 'length', 'truncated', 'model_mismatch', 'choice_mismatch', 'capture_limit', 'transport']) {
     mode = failure; result = await tool(input);
     assert.equal(result.isError, true, failure); assert.equal(result.details.complete, false, failure);
     assert.equal(result.details.status, failure === 'empty' ? 'zero_claims' : 'all_failed');
+    const saved = observedCalls(artifact(result.details.artifact_id));
+    assert.equal(saved.length, 1, 'The actual attempted call remains available for failed and partial output');
+    assert.ok(Buffer.byteLength(JSON.stringify(saved[0].payload.observation)) <= MAX_MINING_OBSERVATION_BYTES);
+    if (failure === 'truncated') {
+      assert.equal(saved[0].payload.observation.result.stopReason, 'stop', 'Fixture SDK permits missing finish_reason');
+      assert.notEqual(saved[0].payload.derived.status, 'ok', 'Default SDK stop is not provider completion evidence');
+    }
+    if (failure === 'model_mismatch') {
+      assert.equal(saved[0].payload.observation.result.model, definition.id);
+      assert.equal(saved[0].payload.observation.result.responseModel, 'conflicting-reported-model');
+      assert.equal(saved[0].payload.derived.status, 'model_changed');
+    }
+    if (failure === 'capture_limit') assert.equal(saved[0].payload.observation.capture_limited, true);
     const response = await tool({ ...input, resume_artifact_id: result.details.artifact_id });
     assert.equal(response.isError, true); checks.push('native-' + failure + '-ledger-not-seen');
   }
@@ -266,8 +427,8 @@ p=Path(sys.argv[1])/'research/artifacts';v=[json.loads(f.read_text()) for f in p
   assert.deepEqual(errors, []);
   write(path.join(fixture, 'receipt.json'), { schema: 'pi-research-mining-native-qualification/v1', ok: true, checks, fixture,
     elapsed_ms: Date.now() - start, source_files: manifest, trace, borrowed_python: borrowedPython,
-    native_provider_calls: providerCalls.length, provider_wire: providerCalls, finishBoundaries, network_requests: 0, model_inferences: 0,
-    scope: 'Actual Pi1.4 registered tool, selected ModelRuntime/auth/OpenAI serializer and installed guarded Python helper. Synthetic SSE in memory; no HTTP/inference or useful-research quality claim. In-memory session/project-selection fixture; no coordinator/intake/root-task acceptance claim.' });
+    native_provider_calls: providerCalls.length, provider_wire: providerCalls, finishBoundaries, sdkComponentControls, network_requests: 0, model_inferences: 0,
+    scope: 'Actual Pi1.4 registered tool, selected ModelRuntime/auth/OpenAI serializer, per-call SDK-hook observer and installed guarded Python admission/finish helpers. Synthetic SSE in memory; zero HTTP/inference. Observed SDK payload/event/result consistency, not raw-wire completeness, checkpoint/family proof, terminal-to-HTTP-attempt attribution, useful-research quality, coordinator/intake or root-task acceptance.' });
   console.log(JSON.stringify({ ok: true, checks: checks.length, fixture, receipt: path.join(fixture, 'receipt.json'), elapsed_ms: Date.now() - start }));
 } catch (error) {
   write(path.join(fixture, 'failure.json'), { ok: false, checks, error: String(error.stack || error), trace, source_files: manifest, providerCalls }); throw error;

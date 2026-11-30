@@ -125,6 +125,19 @@ def validate_mine(store, artifact_id, identity_sha256, deadline=None):
             and payload.get("run_identity_sha256") == rebuilt["run_identity_sha256"]
             and payload.get("model") == spec["model"] and payload.get("mine_timeout_seconds") == spec["mine_timeout_seconds"],
             "Mining source/prompt/schema/model identity differs")
+    # The retained plan selects the protocol. Deleting result provenance cannot
+    # downgrade a newly observed run to the historical hash-only validator.
+    if "execution_binding" in saved:
+        from harness import research_observation
+        binding = research_observation.validate_binding(plan_record)
+        require(record.get("session_id") == binding["session_id"], "Mining result session differs")
+        expected_payload = research_observation.rederive_result(store, plan_record, payload["plan_artifact_id"],
+                                                               payload.get("execution_artifact_id"))
+        require(payload == expected_payload, "Observed mining payload differs from complete call rederivation")
+        check_deadline(deadline)
+    else:
+        require("execution_provenance" not in payload and "execution_artifact_id" not in payload,
+                "Historical mining cannot claim an observed execution")
     expected = len(rebuilt["sources"]) * len(rebuilt["shards"])
     require(type(payload.get("expected_shards")) is int and payload["expected_shards"] == expected and all(type(payload.get(k)) is int and 0 <= payload[k] <= expected
             for k in ("attempted_shards", "analysed_shards"))
@@ -242,6 +255,9 @@ def score(store, artifact_ids, identity_sha256, *, query=None, extraction_schema
                        "attempted_shards": payload["attempted_shards"], "analysed_shards": payload["analysed_shards"],
                        "expected_shards": payload["expected_shards"], "dropped_background_claims": payload["dropped_background_claims"],
                        "failure_ledger": payload["failure_ledger"]}
+        provenance = payload.get("execution_provenance")
+        entry["execution_observation"] = provenance["scope"] if provenance else "historical_unobserved"
+        entry["observed_coverage_complete"] = bool(provenance and provenance["coverage_complete"])
         input_bytes += len(wire(rows)) + len(wire(entry))
         require(input_bytes <= store.maximum, "Consensus input/claim byte budget exceeded; split the batch; no rows were dropped")
         inputs.append(entry)
@@ -310,6 +326,8 @@ def score(store, artifact_ids, identity_sha256, *, query=None, extraction_schema
             "inputs": inputs, "input_claims": len(claims), "claim_rows": claims, "background_claims": len(background),
             "background_claim_indices": [row_indices[id(row)] for row in background], "clusters": clusters,
             "coverage_complete": healthy,
+            "observed_coverage_complete": all(row["observed_coverage_complete"] for row in inputs),
+            "execution_observation_scope": "per-input SDK observations; historical inputs remain unobserved",
             "numeric_evidence": distributions, "coverage": "all supplied mining inputs retained; not coverage of the whole web",
             "run_identity_sha256": digest(wire({"project": store.project, "artifacts": artifact_ids, "intent": intent,
                                                "policy": POLICY, "source_sha256": digest(Path(__file__).read_bytes())}))}
