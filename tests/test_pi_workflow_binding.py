@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import py_compile
 import shutil
 import subprocess
 import sys
@@ -121,6 +122,28 @@ class PiWorkflowBindingTests(unittest.TestCase):
         return {"schema": "pi-workflow-lifecycle/v1", "baseline_sha256": "a" * 64,
                 "native_run_id": 1, "phase": "implementation", "implementation_run_id": None,
                 "criterion_revisions": {"exact-artifact": "b" * 64}, **changes}
+
+    def test_pinned_loaders_ignore_timestamp_valid_stale_bytecode(self):
+        caches = {}
+        for source in (self.runtime / "harness/enforcement.py", self.workflow / "everyday_workflow.py"):
+            original, stat = source.read_bytes(), source.stat()
+            stale = b"raise RuntimeError('STALE_BYTECODE_EXECUTED')\n"
+            self.assertLess(len(stale), len(original))
+            try:
+                source.write_bytes(stale + b" " * (len(original) - len(stale)))
+                os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                cache = Path(py_compile.compile(str(source), doraise=True,
+                                                invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP))
+                caches[cache] = cache.read_bytes()
+            finally:
+                source.write_bytes(original)
+                os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        # Source hashes still match, but an ordinary timestamp-based loader would
+        # execute the retained cache. Both operation and closeout must use bytes.
+        outcome = self.run_work()
+        self.assertEqual(outcome["status"], "supplied_predicate_passed")
+        self.assertTrue(self.finish(outcome)["ok"])
+        self.assertTrue(all(cache.read_bytes() == raw for cache, raw in caches.items()))
 
     def test_lifecycle_run_and_criteria_are_pinned_in_real_supervisor_evidence(self):
         self.binding["lifecycle"] = self.lifecycle()

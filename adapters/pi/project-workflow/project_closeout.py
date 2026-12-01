@@ -110,11 +110,12 @@ def _checked_workflow():
     directory = Path(__file__).resolve().parent
     config = json.loads((directory / "everyday-runtime.json").read_bytes())
     source = directory / "everyday_workflow.py"
-    _require(_sha256(source.read_bytes()) == config.get("helper_sha256"),
+    source_bytes = source.read_bytes()
+    _require(_sha256(source_bytes) == config.get("helper_sha256"),
              "workflow helper source differs")
     specification = importlib.util.spec_from_file_location("pi_closeout_workflow", source)
     helper = importlib.util.module_from_spec(specification)
-    specification.loader.exec_module(helper)
+    exec(compile(source_bytes, str(source), "exec"), helper.__dict__)
     _, engine = helper.runtime_engine(config["runtime"], config["runtime_manifest_sha256"],
                                       config["engine_sha256"])
     return helper, engine

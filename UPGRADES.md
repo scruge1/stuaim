@@ -5,6 +5,28 @@ and remaining adoption limits. Extend this file with later accepted changes.
 Keep private transcripts, machine locators, credentials, and generated run state
 out of the public repository. Git records the resulting commit after publication.
 
+## Load the exact hash-pinned Python source — 2026-12-01
+
+Parent: `9120f2e258613862a8608f94f95ff41e811a37d2`.
+
+The workflow supervisor and closeout helper previously checked source hashes,
+then delegated execution to Python's file loader. A timestamp-valid bytecode
+cache could contain different code while the reviewed source, size and modification
+time still matched. Both loaders now compile and execute the exact source byte
+buffer they verified, preserving the existing module metadata and runtime pins.
+
+The regression creates stale timestamp-based caches for both modules, restores
+the original source bytes and timestamps, and runs a real supervised operation
+and closeout. It also checks that the stale caches remain unchanged. The original
+engine and closeout loaders each reproduced the failure independently before
+their respective fixes.
+
+Validation: 18 focused workflow-binding tests, Ruff0.16.10, whitespace checks,
+and the existing release driver's 20 non-unit checks pass, including all seven
+offline self-tests. The non-unit run explicitly excludes the platform unit groups;
+complete Linux and Windows release qualification remains a separate hosted gate.
+This source change does not update an installed Home or confer target adoption.
+
 ## Continue settled work on the original card — 2026-11-30
 
 Parent: `e14cd253215caa31887d3b402b090e3f7a82b0a7`.
