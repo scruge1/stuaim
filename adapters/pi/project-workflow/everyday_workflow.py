@@ -267,9 +267,14 @@ def runtime_engine(runtime, runtime_sha, engine_sha):
     """Load the exact already-reviewed supervisor, without a second verifier."""
     runtime = checked_runtime(runtime, runtime_sha, engine_sha)
     source = runtime / 'harness' / 'enforcement.py'
-    spec = importlib.util.spec_from_file_location('pi_workflow_bound_engine', source)
-    engine = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(engine)
+    source_bytes = source.read_bytes()
+    if hashlib.sha256(source_bytes).hexdigest() != engine_sha:
+        raise ValueError('Workflow engine source changed before loading')
+    specification = importlib.util.spec_from_file_location('pi_workflow_bound_engine', source)
+    engine = importlib.util.module_from_spec(specification)
+    # A timestamp-valid bytecode cache is not the reviewed source. Execute only
+    # the exact byte buffer whose hash was checked above, without cache reads.
+    exec(compile(source_bytes, str(source), 'exec'), engine.__dict__)
     return runtime, engine
 
 
